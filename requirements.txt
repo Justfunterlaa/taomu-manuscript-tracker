@@ -1,3 +1,4 @@
 PyQt6>=6.6.0
 playwright>=1.45.0
-cryptography>=42.0.0
+# Keep <49.0.0 so macOS Intel (x86_64) installs the prebuilt universal2 static-OpenSSL wheel.
+cryptography>=42.0.0,<49.0.0
