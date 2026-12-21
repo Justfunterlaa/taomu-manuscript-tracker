@@ -203,24 +203,42 @@ class PortalAccountDialog(QDialog):
             return
 
         self._login_btn.setEnabled(False)
-        self._login_status.setText("浏览器已打开：请完成登录并打开你的稿件列表页，看到稿件后直接关闭浏览器窗口即可。")
+        self._login_status.setText("浏览器已打开：请完成登录并进入你的稿件列表页，软件会自动实时监测。")
+        tmp_acct = PortalAccount(
+            id="preview_capture",
+            adapter_id=self._adapter_id,
+            display_name=self._name_edit.text().strip() or self._adapter.meta.name,
+            portal_url=start_url,
+        )
+
+        def _on_live_snapshot(page_url: str, page_html: str) -> None:
+            assert self._adapter is not None
+            found = self._adapter.parse_captured_snapshots(tmp_acct, [(page_url, page_html)])
+            if found:
+                self.captured_snapshots = [(page_url, page_html)]
+                if isinstance(url_widget, QLineEdit) and page_url.startswith(("http://", "https://")):
+                    url_widget.setText(page_url)
+                self._login_status.setText(
+                    f"已实时检测到 {len(found)} 篇稿件！关闭浏览器并点击「保存并同步」即可立即导入。"
+                )
 
         def _done(result: InteractiveLoginResult, err: str) -> None:
             self._login_btn.setEnabled(True)
             if err:
                 self._login_status.setText("启动浏览器失败：" + err)
                 return
-            self.captured_snapshots = list(result.snapshots)
+            if result.snapshots:
+                self.captured_snapshots = list(result.snapshots)
             if result.final_url and isinstance(url_widget, QLineEdit) and not url_widget.text().strip():
                 url_widget.setText(result.final_url)
             if self.captured_snapshots:
                 self._login_status.setText(
-                    f"已捕获登录会话与 {len(self.captured_snapshots)} 个浏览页面，点击「保存并同步」即可导入稿件。"
+                    f"已捕获登录会话与浏览页面，点击「保存并同步」即可立即导入稿件。"
                 )
             else:
                 self._login_status.setText("登录会话已保存，点击「保存并同步」即可开始查询。")
 
-        started = self._scheduler.launch_interactive_login(start_url, _done)
+        started = self._scheduler.launch_interactive_login(start_url, _done, on_snapshot=_on_live_snapshot)
         if not started:
             self._login_btn.setEnabled(True)
             self._login_status.setText("已有浏览器登录窗口正在运行，请先关闭它。")

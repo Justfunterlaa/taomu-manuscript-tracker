@@ -86,7 +86,7 @@ _SSO_HOST_HINTS = (
 )
 
 _CHALLENGE_TITLE_RE = re.compile(
-    r"(just\s+a\s+moment|请稍候|attention\s+required|access\s+denied|verify\s+you\s+are\s+human|checking\s+your\s+browser|security\s+check)",
+    r"(just\s+a\s+moment|请稍候|attention\s+required|access\s+denied|request\s+rejected|verify\s+you\s+are\s+human|checking\s+your\s+browser|security\s+check)",
     re.IGNORECASE,
 )
 

@@ -2,6 +2,7 @@
 
 import unittest
 
+from taomu_tracker.adapters.browser_portals import extract_rex_manuscripts
 from taomu_tracker.adapters.public_apis import (
     extract_elsevier_uuids,
     parse_arxiv_atom,
@@ -168,6 +169,52 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual(len(parsed), 1)
         self.assertEqual(parsed[0].manuscript_id, "2612.01234v2")
         self.assertIn("Accepted at CVPR 2027", parsed[0].raw_status)
+
+    def test_ieee_rex_dashboard_parser(self):
+        html = """
+        <html>
+          <head><title>My Submissions | IEEE Publishing</title></head>
+          <body>
+            <div class="card">
+              <div>IEEE Transactions on Neural Networks and Learning Systems</div>
+              <div>Regular Paper</div>
+              <h3>Multi-Robot Task Planning via Error-Informed Process Reward Learning</h3>
+              <dl>
+                <dt>Submission Status</dt><dd>Under Review</dd>
+                <dt>Manuscript ID</dt><dd>TNNLS-2026-P-53338</dd>
+                <dt>Submitted On</dt><dd>15 December 2026 by Author A</dd>
+                <dt>Submission Started</dt><dd>15 December 2026 by Author A</dd>
+              </dl>
+              <a href="/submission/overview/1">Submission overview</a>
+            </div>
+            <div class="card">
+              <div>IEEE Transactions on Industrial Informatics</div>
+              <div>Regular Paper</div>
+              <h3>Redundancy-Based Data-Driven Iterative Learning Control</h3>
+              <dl>
+                <dt>Submission Status</dt><dd>Under Review</dd>
+                <dt>Manuscript ID</dt><dd>TII-26-11292</dd>
+                <dt>Submitted On</dt><dd>13 November 2026 by Author A</dd>
+              </dl>
+              <a href="/submission/overview/2">Submission overview</a>
+            </div>
+          </body>
+        </html>
+        """
+        items = extract_rex_manuscripts(
+            html,
+            default_journal="IEEE Author Portal",
+            base_url="https://ieee.submission.researchexchange.com/submission/dashboard",
+        )
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0].journal, "IEEE Transactions on Neural Networks and Learning Systems")
+        self.assertEqual(items[0].manuscript_id, "TNNLS-2026-P-53338")
+        self.assertEqual(items[0].raw_status, "Under Review")
+        self.assertEqual(items[0].submitted_date, "2026-12-15")
+        self.assertEqual(items[0].detail_url, "https://ieee.submission.researchexchange.com/submission/overview/1")
+        self.assertEqual(items[1].journal, "IEEE Transactions on Industrial Informatics")
+        self.assertEqual(items[1].manuscript_id, "TII-26-11292")
+        self.assertEqual(items[1].submitted_date, "2026-11-13")
 
 
 if __name__ == "__main__":

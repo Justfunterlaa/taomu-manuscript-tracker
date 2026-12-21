@@ -186,8 +186,9 @@ def normalize_date(raw: str | None) -> str:
     if iso_match:
         return iso_match.group(1)
 
-    # Strip trailing timezone/time chunks for common date formats
-    trimmed = re.sub(r"\s+\d{1,2}:\d{2}(:\d{2})?.*$", "", text).strip()
+    # Strip trailing author attribution ("15 December 2026 by Tao Shi") and time chunks
+    trimmed = re.sub(r"\s+by\s+.*$", "", text, flags=re.IGNORECASE).strip()
+    trimmed = re.sub(r"\s+\d{1,2}:\d{2}(:\d{2})?.*$", "", trimmed).strip()
     for fmt in _DATE_FORMATS:
         try:
             dt = datetime.strptime(trimmed, fmt)

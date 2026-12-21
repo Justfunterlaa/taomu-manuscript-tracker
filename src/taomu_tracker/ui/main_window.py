@@ -522,7 +522,7 @@ class MainWindow(QMainWindow):
 
         self._notify_cb = QCheckBox("稿件状态变化时发送 Windows 桌面通知")
         self._tray_cb = QCheckBox("点击窗口关闭按钮时最小化到系统托盘继续后台查询")
-        self._headless_cb = QCheckBox("定时查询时使用无头静默模式（遇到人机验证时改点「浏览器登录」）")
+        self._headless_cb = QCheckBox("定时查询时使用无头静默模式（不推荐：IEEE / ScholarOne / MDPI 等常拦截无头模式）")
         form.addRow("桌面通知：", self._notify_cb)
         form.addRow("后台常驻：", self._tray_cb)
         form.addRow("查询模式：", self._headless_cb)
@@ -593,6 +593,7 @@ class MainWindow(QMainWindow):
         self._scheduler.account_checking.connect(self._on_account_checking)
         self._scheduler.account_updated.connect(self._on_account_updated)
         self._scheduler.status_changes_detected.connect(self._on_status_changes)
+        self._scheduler.status_notice.connect(lambda m: self.statusBar().showMessage(m))
 
     def _startup_hint(self) -> None:
         if not self._store.list_accounts():
@@ -718,7 +719,7 @@ class MainWindow(QMainWindow):
             self._theme_combo.setCurrentIndex(tidx)
         self._notify_cb.setChecked(bool(cfg.get("notify_enabled", True)))
         self._tray_cb.setChecked(bool(cfg.get("minimize_to_tray", True)))
-        self._headless_cb.setChecked(bool(cfg.get("headless_poll", True)))
+        self._headless_cb.setChecked(bool(cfg.get("headless_poll", False)))
 
     # ───────────────────────── User Actions ─────────────────────────
 
@@ -803,31 +804,35 @@ class MainWindow(QMainWindow):
     def _login_account(self, acct: PortalAccount) -> None:
         adapter = get_adapter(acct.adapter_id)
         url = acct.portal_url or (adapter.meta.default_url if adapter else "")
-        self.statusBar().showMessage(f"正在为「{acct.display_name}」打开登录窗口，进入稿件列表页后关闭浏览器即可同步...")
+        self.statusBar().showMessage(
+            f"已打开「{acct.display_name}」登录浏览器：登录并进入稿件列表页后将自动实时同步，无需卡顿等待。"
+        )
+        synced = {"count": 0}
+
+        def _on_live_snapshot(page_url: str, page_html: str) -> None:
+            n = self._scheduler.ingest_interactive_snapshots(acct.id, [(page_url, page_html)])
+            if n > 0:
+                synced["count"] = max(synced["count"], n)
+                self.statusBar().showMessage(
+                    f"已实时同步 {n} 篇「{acct.display_name}」稿件到投稿看板！你可以关闭浏览器窗口了。"
+                )
+                self.refresh_all_views()
 
         def _done(result: InteractiveLoginResult, err: str) -> None:
             if err:
                 QMessageBox.warning(self, "无法打开浏览器", err)
                 return
-            if result.final_url and not acct.portal_url:
-                self._store.upsert_account(
-                    account_id=acct.id,
-                    adapter_id=acct.adapter_id,
-                    display_name=acct.display_name,
-                    portal_url=result.final_url,
-                    username=acct.username,
-                    password=None,
-                    config=acct.config,
-                    enabled=acct.enabled,
-                )
             imported = self._scheduler.ingest_interactive_snapshots(acct.id, result.snapshots)
-            if imported > 0:
-                self.statusBar().showMessage(f"已从浏览器页面直接同步 {imported} 篇「{acct.display_name}」稿件。")
+            if imported > 0 or synced["count"] > 0:
+                total = max(imported, synced["count"])
+                self.statusBar().showMessage(f"「{acct.display_name}」已成功同步 {total} 篇稿件。")
                 self.refresh_all_views()
             else:
                 self._scheduler.check_account(acct.id)
 
-        self._scheduler.launch_interactive_login(url, _done)
+        started = self._scheduler.launch_interactive_login(url, _done, on_snapshot=_on_live_snapshot)
+        if not started:
+            self._scheduler.check_account(acct.id)
 
     def _delete_account(self, acct: PortalAccount) -> None:
         ans = QMessageBox.question(

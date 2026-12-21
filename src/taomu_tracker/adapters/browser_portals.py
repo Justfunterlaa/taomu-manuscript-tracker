@@ -13,6 +13,8 @@ from playwright.sync_api import Page
 from ..core.browser import BrowserSessionManager, collect_frame_snapshots, wait_for_stable_page
 from ..core.models import CheckResult, ParsedManuscript, PortalAccount, Stage
 from ..core.normalize import classify_stage, clean_text, normalize_date
+from html import unescape
+from urllib.parse import urljoin
 from .base import AdapterField, AdapterMeta, BasePortalAdapter, JournalPreset
 from .table_extractor import (
     extract_manuscripts_from_html,
@@ -61,6 +63,145 @@ def _dedupe_manuscripts(items: list[ParsedManuscript]) -> list[ParsedManuscript]
             seen.add(key)
             deduped.append(m)
     return deduped
+
+
+_PAPER_TYPES = {
+    "regular paper",
+    "short paper",
+    "full paper",
+    "brief paper",
+    "letter",
+    "letters",
+    "correspondence",
+    "research article",
+    "original article",
+    "review article",
+    "survey paper",
+    "technical note",
+    "communication",
+    "perspective",
+    "comment",
+    "editorial",
+}
+
+
+def extract_rex_manuscripts(html: str, default_journal: str, base_url: str = "") -> list[ParsedManuscript]:
+    """
+    Precision parser for Atypon Research Exchange dashboards (IEEE Author Portal, Wiley ReX).
+
+    Each card presents:
+      <Journal Name>
+      <Article Type> (e.g., Regular Paper)
+      <Manuscript Title>
+      Submission Status   <Status>
+      Manuscript ID       <ID>
+      Submitted On        <Date by Author>
+      Submission Started  <Date by Author>
+      [Submission overview ->]
+    """
+    if not html or ("submission status" not in html.lower() and "manuscript id" not in html.lower()):
+        return []
+
+    # Preserve submission overview hrefs in order if present
+    overview_hrefs = [
+        urljoin(base_url, unescape(m.group(1))) if base_url else unescape(m.group(1))
+        for m in re.finditer(
+            r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>[^<]*submission\s+overview',
+            html,
+            flags=re.IGNORECASE,
+        )
+    ]
+
+    cleaned = re.sub(r"<(script|style|noscript|svg)[^>]*>.*?</\1>", "\n", html, flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"</?(div|section|article|li|tr|td|th|dt|dd|p|h[1-6]|br|span)[^>]*>", "\n", cleaned, flags=re.IGNORECASE)
+    cleaned = unescape(re.sub(r"<[^>]+>", " ", cleaned))
+    lines = [clean_text(ln) for ln in cleaned.splitlines()]
+    lines = [ln for ln in lines if ln]
+
+    results: list[ParsedManuscript] = []
+    anchor_indices = [i for i, ln in enumerate(lines) if re.fullmatch(r"submission\s+status:?", ln, re.IGNORECASE)]
+
+    for card_idx, pos in enumerate(anchor_indices):
+        status = ""
+        mid = ""
+        submitted = ""
+
+        # Parse label/value pairs right after "Submission Status"
+        end_scan = anchor_indices[card_idx + 1] if card_idx + 1 < len(anchor_indices) else min(len(lines), pos + 18)
+        i = pos
+        while i < end_scan:
+            low = lines[i].lower().rstrip(":")
+            nxt = lines[i + 1] if i + 1 < end_scan else ""
+            if low == "submission status" and nxt:
+                status = nxt
+                i += 2
+                continue
+            if low in ("manuscript id", "submission id") and nxt:
+                mid = nxt
+                i += 2
+                continue
+            if low in ("submitted on", "submission started") and nxt and not submitted:
+                submitted = normalize_date(nxt)
+                i += 2
+                continue
+            i += 1
+
+        if not status:
+            continue
+
+        # Look backwards up to 8 lines (stopping at previous card's "Submission overview") for Journal & Title
+        back_limit = max(0, pos - 8)
+        if card_idx > 0:
+            back_limit = max(back_limit, anchor_indices[card_idx - 1] + 2)
+        header_lines: list[str] = []
+        for j in range(pos - 1, back_limit - 1, -1):
+            cand = lines[j]
+            low = cand.lower()
+            if any(
+                stop in low
+                for stop in (
+                    "submission overview",
+                    "further information will be emailed",
+                    "this submission is under",
+                    "my submissions",
+                    "submitted on",
+                    "submission started",
+                    "manuscript id",
+                    "find a publication",
+                )
+            ):
+                break
+            if low in _PAPER_TYPES:
+                continue
+            if len(cand) < 4:
+                continue
+            header_lines.append(cand)
+        header_lines.reverse()
+
+        journal = default_journal
+        title = ""
+        if len(header_lines) >= 2:
+            journal = header_lines[0]
+            title = header_lines[-1]
+        elif len(header_lines) == 1:
+            title = header_lines[0]
+
+        if not title and not mid:
+            continue
+
+        detail_url = overview_hrefs[card_idx] if card_idx < len(overview_hrefs) else base_url
+        results.append(
+            ParsedManuscript(
+                journal=journal,
+                manuscript_id=mid,
+                title=title or mid,
+                raw_status=status,
+                submitted_date=submitted,
+                detail_url=detail_url,
+            )
+        )
+
+    return _dedupe_manuscripts(results)
 
 
 def _extract_cards_from_html(html: str, default_journal: str, base_url: str = "") -> list[ParsedManuscript]:
@@ -187,7 +328,7 @@ def _poll_browser_portal(
             message="请先填写具体的期刊投稿网址，或点击「浏览器登录」进入作者稿件页。",
         )
 
-    with browser.open_context(headless=headless) as ctx:
+    with browser.open_context(headless=headless, minimized=(not headless)) as ctx:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         try:
             page.goto(target_url, wait_until="domcontentloaded", timeout=35_000)
@@ -200,7 +341,7 @@ def _poll_browser_portal(
                     message=f"无法访问该网址（请确认网络或代理可用）：{err_msg[:120]}",
                 )
 
-        cur_url, title, html = wait_for_stable_page(page, max_wait_s=16.0)
+        cur_url, title, html = wait_for_stable_page(page, max_wait_s=22.0)
 
         if looks_like_challenge_page(html, cur_url, title):
             return CheckResult(
@@ -237,9 +378,11 @@ def _poll_browser_portal(
                 pass
 
         manuscripts: list[ParsedManuscript] = []
+        # 1. Precision Research Exchange parser (IEEE Author Portal / Wiley ReX)
         if use_card_extractor:
-            manuscripts.extend(_card_js_extractor(page, account.display_name))
+            manuscripts.extend(extract_rex_manuscripts(html, account.display_name, base_url=cur_url))
 
+        # 2. Classic HTML tables across all frames (ScholarOne / Editorial Manager / PaperPlaza / OJS)
         if not manuscripts:
             for doc_url, doc_html in collect_frame_snapshots(page):
                 found = extract_manuscripts_from_html(
@@ -248,6 +391,10 @@ def _poll_browser_portal(
                     default_journal=account.display_name,
                 )
                 manuscripts.extend(found)
+
+        # 3. Generic SPA card DOM fallback
+        if not manuscripts and use_card_extractor:
+            manuscripts.extend(_card_js_extractor(page, account.display_name))
 
         deduped = _dedupe_manuscripts(manuscripts)
         return CheckResult(
@@ -283,7 +430,11 @@ class _BaseBrowserAdapter(BasePortalAdapter):
         for url, html in reversed(snapshots):
             if looks_like_login_page(html, url) or looks_like_challenge_page(html, url):
                 continue
-            found = extract_manuscripts_from_html(html, base_url=url, default_journal=account.display_name)
+            found: list[ParsedManuscript] = []
+            if self.use_card_fallback:
+                found = extract_rex_manuscripts(html, account.display_name, base_url=url)
+            if not found:
+                found = extract_manuscripts_from_html(html, base_url=url, default_journal=account.display_name)
             if not found and self.use_card_fallback:
                 found = _extract_cards_from_html(html, account.display_name, base_url=url)
             if found:
@@ -303,14 +454,14 @@ class IEEEAuthorPortalAdapter(_BaseBrowserAdapter):
         badge_text="IE",
         badge_color="#00629B",
         summary="新版 IEEE 统一投稿看板，一次登录自动同步旗下新系统期刊稿件",
-        default_url="https://ieee.submission.researchexchange.com/",
+        default_url="https://ieee.submission.researchexchange.com/submission/dashboard",
         supports_interactive_login=True,
-        help_text="点击「打开浏览器登录」，在弹出的窗口中登录 IEEE 账号并进入你的投稿看板，看到稿件列表后关闭浏览器即可自动导入。",
+        help_text="点击「打开浏览器登录」，登录 IEEE 账号进入 My Submissions 看板后，软件会自动实时导入稿件，看到同步成功提示即可关闭浏览器。",
         fields=(
             AdapterField(
                 key="portal_url",
                 label="IEEE Author Portal 网址",
-                placeholder="https://ieee.submission.researchexchange.com/",
+                placeholder="https://ieee.submission.researchexchange.com/submission/dashboard",
                 required=True,
             ),
             AdapterField(key="username", label="IEEE 邮箱（选填，推荐直接浏览器登录）"),

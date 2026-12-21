@@ -29,6 +29,8 @@ class TestNormalize(unittest.TestCase):
         self.assertEqual(normalize_date("21-Dec-2026"), "2026-12-21")
         self.assertEqual(normalize_date("Dec 21, 2026"), "2026-12-21")
         self.assertEqual(normalize_date("2026年12月21日"), "2026-12-21")
+        self.assertEqual(normalize_date("15 December 2026 by Tao Shi"), "2026-12-15")
+        self.assertEqual(normalize_date("13 November 2026 by Tao Shi"), "2026-11-13")
         self.assertEqual(normalize_date("2026/05/03 14:20"), "2026-05-03")
         self.assertEqual(normalize_date(""), "")
 

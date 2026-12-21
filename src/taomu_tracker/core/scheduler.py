@@ -1,4 +1,4 @@
-"""Background Qt worker threads and periodic scheduler for manuscript polling and login capture."""
+"""Background Qt worker threads and periodic scheduler with live interactive login capture."""
 
 from __future__ import annotations
 
@@ -76,8 +76,9 @@ class _PollWorker(QThread):
 
 
 class _InteractiveLoginWorker(QThread):
-    """Opens a visible Playwright browser window for user login without freezing Qt UI."""
+    """Opens a visible browser window for user login and streams live page snapshots back to Qt."""
 
+    live_snapshot = pyqtSignal(str, str)  # (url, html)
     finished_session = pyqtSignal(object, str)  # (InteractiveLoginResult, error_message)
 
     def __init__(self, browser: BrowserSessionManager, start_url: str) -> None:
@@ -87,19 +88,23 @@ class _InteractiveLoginWorker(QThread):
 
     def run(self) -> None:
         try:
-            res = self._browser.open_interactive_login(self._start_url)
+            res = self._browser.open_interactive_login(
+                self._start_url,
+                on_snapshot=lambda u, h: self.live_snapshot.emit(u, h),
+            )
             self.finished_session.emit(res, "")
         except Exception as exc:
             self.finished_session.emit(InteractiveLoginResult(), str(exc))
 
 
 class PollScheduler(QObject):
-    """Coordinates manual refresh triggers, periodic background timers, and interactive login."""
+    """Coordinates manual refresh triggers, periodic timers, and live interactive login sync."""
 
     poll_state_changed = pyqtSignal(bool)
     account_checking = pyqtSignal(str)
     account_updated = pyqtSignal(object, list)
     status_changes_detected = pyqtSignal(list)
+    status_notice = pyqtSignal(str)
 
     def __init__(self, store: TrackerStore, browser: BrowserSessionManager, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -114,6 +119,10 @@ class PollScheduler(QObject):
     @property
     def is_busy(self) -> bool:
         return self._worker is not None and self._worker.isRunning()
+
+    @property
+    def is_login_open(self) -> bool:
+        return (self._login_worker is not None and self._login_worker.isRunning()) or self._browser.is_interactive_open
 
     def apply_settings(self) -> None:
         cfg = self._store.get_settings()
@@ -131,10 +140,15 @@ class PollScheduler(QObject):
         return self.check_accounts([account_id])
 
     def check_accounts(self, account_ids: list[str]) -> bool:
+        if self.is_login_open:
+            # Never deadlock waiting on _BROWSER_LOCK while the visible login browser is open!
+            self._browser.trigger_live_scan()
+            self.status_notice.emit("正在从已打开的浏览器登录窗口实时读取稿件（读取完成后可关闭浏览器窗口）...")
+            return True
         if self.is_busy or not account_ids:
             return False
         cfg = self._store.get_settings()
-        headless = bool(cfg.get("headless_poll", True))
+        headless = bool(cfg.get("headless_poll", False))
         self._worker = _PollWorker(self._store, self._browser, account_ids, headless=headless)
         self._worker.account_started.connect(self.account_checking)
         self._worker.account_finished.connect(self._on_account_finished)
@@ -143,10 +157,16 @@ class PollScheduler(QObject):
         self._worker.start()
         return True
 
-    def ingest_interactive_snapshots(self, account_id: str, snapshots: list[tuple[str, str]]) -> int:
+    def ingest_interactive_snapshots(
+        self,
+        account_id: str,
+        snapshots: list[tuple[str, str]],
+        *,
+        update_url_on_hit: bool = True,
+    ) -> int:
         """
         Parse manuscripts passively captured during interactive login and persist them immediately.
-        Returns the number of manuscripts imported.
+        Also upgrades the account's saved portal_url to the exact dashboard URL when manuscripts are found.
         """
         account = self._store.get_account(account_id)
         if account is None or not snapshots:
@@ -154,14 +174,36 @@ class PollScheduler(QObject):
         adapter = get_adapter(account.adapter_id)
         if adapter is None:
             return 0
-        parsed = adapter.parse_captured_snapshots(account, snapshots)
+
+        hit_url = ""
+        parsed = []
+        for url, html in reversed(snapshots):
+            found = adapter.parse_captured_snapshots(account, [(url, html)])
+            if found:
+                parsed = found
+                hit_url = url
+                break
+
         if not parsed:
             return 0
+
+        if update_url_on_hit and hit_url and hit_url.startswith(("http://", "https://")) and hit_url != account.portal_url:
+            self._store.upsert_account(
+                account_id=account.id,
+                adapter_id=account.adapter_id,
+                display_name=account.display_name,
+                portal_url=hit_url,
+                username=account.username,
+                password=None,
+                config=account.config,
+                enabled=account.enabled,
+            )
+
         res = CheckResult(
             account_id=account.id,
             ok=True,
             manuscripts=parsed,
-            message=f"已从登录浏览页面同步 {len(parsed)} 篇稿件",
+            message=f"已从登录浏览器实时同步 {len(parsed)} 篇稿件",
         )
         changes = self._store.apply_check_result(res)
         self.account_updated.emit(res, changes)
@@ -173,10 +215,14 @@ class PollScheduler(QObject):
         self,
         start_url: str,
         on_done: Callable[[InteractiveLoginResult, str], None],
+        *,
+        on_snapshot: Callable[[str, str], None] | None = None,
     ) -> bool:
-        if self._login_worker is not None and self._login_worker.isRunning():
+        if self.is_login_open:
             return False
         self._login_worker = _InteractiveLoginWorker(self._browser, start_url)
+        if on_snapshot is not None:
+            self._login_worker.live_snapshot.connect(on_snapshot)
         self._login_worker.finished_session.connect(on_done)
         self._login_worker.start()
         return True

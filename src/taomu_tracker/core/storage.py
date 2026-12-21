@@ -30,7 +30,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "theme": "light",
     "language": "zh",
     "browser_channel": "auto",
-    "headless_poll": True,
+    "headless_poll": False,
 }
 
 

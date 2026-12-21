@@ -1,4 +1,4 @@
-"""Playwright persistent browser session manager with redirect stabilization and interactive capture."""
+"""Playwright persistent browser session manager with redirect stabilization and live interactive sync."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import pathlib
 import threading
 import time
-from typing import Iterator
+from typing import Callable, Iterator
 
 from playwright.sync_api import BrowserContext, Page, sync_playwright
 
@@ -34,9 +34,9 @@ def _channel_candidates(preferred: str) -> list[str | None]:
     return ["msedge", "chrome", None]
 
 
-def wait_for_stable_page(page: Page, *, max_wait_s: float = 18.0) -> tuple[str, str, str]:
+def wait_for_stable_page(page: Page, *, max_wait_s: float = 22.0) -> tuple[str, str, str]:
     """
-    Wait until SSO/JS redirects settle and return (final_url, page_title, html_content).
+    Wait until SSO/JS redirects and loading spinners settle, then return (url, title, html).
     Safely retries transient Playwright 'navigating' or 'Execution context was destroyed' errors.
     """
     deadline = time.monotonic() + max_wait_s
@@ -53,18 +53,27 @@ def wait_for_stable_page(page: Page, *, max_wait_s: float = 18.0) -> tuple[str, 
 
         try:
             cur_url = page.url or ""
-            title = page.title() or ""
+            title = (page.title() or "").strip()
             html = page.content() or ""
             last_html = html
             last_title = title
-            if cur_url and cur_url == last_url and len(html) > 200:
+
+            # Detect intermediate SSO / SPA loading screens that are still redirecting
+            low_title = title.lower()
+            is_loading = (
+                low_title in ("", "loading...", "loading", "redirecting...", "please wait...")
+                or ("autosignin=y" in cur_url.lower() and 'type="password"' not in html.lower() and "request rejected" not in low_title)
+            )
+            if is_loading:
+                stable_ticks = 0
+                last_url = cur_url
+            elif cur_url and cur_url == last_url and len(html) > 200:
                 stable_ticks += 1
                 if stable_ticks >= 2:
-                    # One brief settle wait for SPA tables/cards to finish hydrating.
                     try:
                         page.wait_for_load_state("networkidle", timeout=3500)
                         cur_url = page.url or cur_url
-                        title = page.title() or title
+                        title = (page.title() or title).strip()
                         html = page.content() or html
                     except Exception:
                         pass
@@ -73,16 +82,15 @@ def wait_for_stable_page(page: Page, *, max_wait_s: float = 18.0) -> tuple[str, 
                 stable_ticks = 0
                 last_url = cur_url
         except Exception:
-            # Page is mid-navigation or context was replaced during redirect; retry cleanly.
             stable_ticks = 0
 
         try:
-            page.wait_for_timeout(600)
+            page.wait_for_timeout(650)
         except Exception:
             break
 
     try:
-        return page.url or last_url, page.title() or last_title, page.content() or last_html
+        return page.url or last_url, (page.title() or last_title).strip(), page.content() or last_html
     except Exception:
         return last_url, last_title, last_html
 
@@ -112,13 +120,23 @@ class BrowserSessionManager:
     def __init__(self, profile_dir: pathlib.Path, preferred_channel: str = "auto") -> None:
         self._profile_dir = profile_dir
         self._preferred_channel = preferred_channel
+        self._interactive_active = False
+        self._live_scan_event = threading.Event()
+
+    @property
+    def is_interactive_open(self) -> bool:
+        return self._interactive_active
+
+    def trigger_live_scan(self) -> None:
+        """Ask an already-open interactive login browser to immediately capture and emit snapshots."""
+        self._live_scan_event.set()
 
     def set_preferred_channel(self, channel: str) -> None:
         self._preferred_channel = channel or "auto"
 
     @contextmanager
-    def open_context(self, *, headless: bool = True) -> Iterator[BrowserContext]:
-        """Open the persistent browser context cleanly and close it upon exit."""
+    def open_context(self, *, headless: bool = False, minimized: bool = False) -> Iterator[BrowserContext]:
+        """Open a channel-isolated persistent browser context cleanly and close it upon exit."""
         self._profile_dir.mkdir(parents=True, exist_ok=True)
         with _BROWSER_LOCK:
             pw = sync_playwright().start()
@@ -129,9 +147,13 @@ class BrowserSessionManager:
                     "--no-first-run",
                     "--no-default-browser-check",
                 ]
+                if not headless and minimized:
+                    args.append("--start-minimized")
                 for channel in _channel_candidates(self._preferred_channel):
+                    chan_dir = self._profile_dir / f"profile_{channel or 'chromium'}"
+                    chan_dir.mkdir(parents=True, exist_ok=True)
                     kwargs: dict = {
-                        "user_data_dir": str(self._profile_dir),
+                        "user_data_dir": str(chan_dir),
                         "headless": headless,
                         "args": args,
                         "viewport": {"width": 1280, "height": 860},
@@ -162,49 +184,69 @@ class BrowserSessionManager:
                 except Exception:
                     pass
 
-    def open_interactive_login(self, start_url: str) -> InteractiveLoginResult:
+    def open_interactive_login(
+        self,
+        start_url: str,
+        *,
+        on_snapshot: Callable[[str, str], None] | None = None,
+    ) -> InteractiveLoginResult:
         """
-        Launch a visible browser window so the user can sign in, pass any verification,
-        and open their author manuscript list. Passively snapshots visited pages so closing
-        the window immediately syncs the manuscripts the user just viewed.
+        Launch a visible browser window so the user can sign in and view their manuscript list.
+        Passively captures visited pages AND emits live snapshots while the window is still open
+        so manuscripts sync immediately without waiting for the user to close the browser.
         """
         final_url = start_url
         snapshots_by_url: dict[str, str] = {}
+        last_emitted_sig: dict[str, tuple[int, int]] = {}
+        self._interactive_active = True
+        self._live_scan_event.clear()
 
-        with self.open_context(headless=False) as ctx:
-            page: Page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            if start_url:
-                try:
-                    page.goto(start_url, wait_until="domcontentloaded", timeout=45_000)
-                except Exception:
-                    pass
+        try:
+            with self.open_context(headless=False) as ctx:
+                page: Page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                if start_url:
+                    try:
+                        page.goto(start_url, wait_until="domcontentloaded", timeout=45_000)
+                    except Exception:
+                        pass
 
-            def _capture_page(p: Page) -> None:
-                nonlocal final_url
-                try:
-                    u = p.url
-                    if not u or not u.startswith(("http://", "https://")):
-                        return
-                    final_url = u
-                    html = p.content()
-                    if html and len(html) > 300:
+                def _capture_page(p: Page, force_emit: bool = False) -> None:
+                    nonlocal final_url
+                    try:
+                        u = p.url
+                        if not u or not u.startswith(("http://", "https://")):
+                            return
+                        final_url = u
+                        html = p.content()
+                        if not html or len(html) <= 300:
+                            return
                         snapshots_by_url[u] = html
-                        if len(snapshots_by_url) > 12:
+                        if len(snapshots_by_url) > 14:
                             oldest = next(iter(snapshots_by_url))
                             snapshots_by_url.pop(oldest, None)
-                except Exception:
-                    pass
+                        sig = (len(html), hash(html[:4000]) ^ hash(html[-4000:]))
+                        if on_snapshot is not None and (force_emit or last_emitted_sig.get(u) != sig):
+                            last_emitted_sig[u] = sig
+                            on_snapshot(u, html)
+                    except Exception:
+                        pass
 
-            tick = 0
-            while ctx.pages:
-                tick += 1
-                if tick % 3 == 0:
-                    for p in list(ctx.pages):
-                        _capture_page(p)
-                try:
-                    ctx.pages[0].wait_for_timeout(450)
-                except Exception:
-                    break
+                tick = 0
+                while ctx.pages:
+                    tick += 1
+                    forced = self._live_scan_event.is_set()
+                    if forced:
+                        self._live_scan_event.clear()
+                    if forced or tick % 3 == 0:
+                        for p in list(ctx.pages):
+                            _capture_page(p, force_emit=forced)
+                    try:
+                        ctx.pages[0].wait_for_timeout(450)
+                    except Exception:
+                        break
+        finally:
+            self._interactive_active = False
+            self._live_scan_event.clear()
 
         return InteractiveLoginResult(
             final_url=final_url,
