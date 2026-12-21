@@ -1,4 +1,4 @@
-"""Portable and frozen-executable path resolution for Windows."""
+"""Portable and frozen-executable path resolution for Windows and macOS."""
 
 from __future__ import annotations
 
@@ -25,11 +25,18 @@ def resource_root() -> pathlib.Path:
 
 
 def asset_path(name: str) -> pathlib.Path:
-    """Resolve an asset file inside assets/."""
-    candidate = resource_root() / "assets" / name
-    if candidate.exists():
-        return candidate
-    return project_root() / "assets" / name
+    """Resolve an asset file inside assets/ across Windows, macOS .app, and source checkouts."""
+    candidates = [
+        resource_root() / "assets" / name,
+        project_root() / "assets" / name,
+    ]
+    if getattr(sys, "frozen", False):
+        # macOS .app bundles may expose bundled data under Contents/Resources/assets
+        candidates.append(pathlib.Path(sys.executable).resolve().parent.parent / "Resources" / "assets" / name)
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return candidates[0]
 
 
 def publisher_logo_path(adapter_id: str) -> pathlib.Path:
@@ -38,10 +45,19 @@ def publisher_logo_path(adapter_id: str) -> pathlib.Path:
 
 
 def data_dir() -> pathlib.Path:
-    """Return the writable data directory, overridable via TAOMU_DATA_DIR."""
+    """
+    Return the writable data directory, overridable via TAOMU_DATA_DIR.
+    - Windows: portable data/ folder beside the executable (or repo root).
+    - macOS: ~/Library/Application Support/TaomuManuscriptTracker (safe inside read-only /Applications .app).
+    - Other POSIX: ~/.local/share/TaomuManuscriptTracker.
+    """
     override = os.environ.get("TAOMU_DATA_DIR", "").strip()
     if override:
         path = pathlib.Path(override).expanduser().resolve()
+    elif sys.platform == "darwin":
+        path = pathlib.Path.home() / "Library" / "Application Support" / "TaomuManuscriptTracker"
+    elif sys.platform != "win32":
+        path = pathlib.Path.home() / ".local" / "share" / "TaomuManuscriptTracker"
     else:
         path = project_root() / "data"
     path.mkdir(parents=True, exist_ok=True)

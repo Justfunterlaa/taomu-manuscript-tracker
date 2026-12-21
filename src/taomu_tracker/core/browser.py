@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import pathlib
+import sys
 import threading
 import time
 from typing import Callable, Iterator
@@ -30,7 +31,10 @@ def _channel_candidates(preferred: str) -> list[str | None]:
     if pref == "chrome":
         return ["chrome", "msedge", None]
     if pref == "chromium":
-        return [None, "msedge", "chrome"]
+        return [None, "chrome", "msedge"]
+    # macOS users overwhelmingly have Chrome; Windows always ships with Edge.
+    if sys.platform == "darwin":
+        return ["chrome", "msedge", None]
     return ["msedge", "chrome", None]
 
 
@@ -148,7 +152,10 @@ class BrowserSessionManager:
                     "--no-default-browser-check",
                 ]
                 if not headless and minimized:
-                    args.append("--start-minimized")
+                    if sys.platform == "win32":
+                        args.append("--start-minimized")
+                    else:
+                        args.append("--window-position=-2400,-2400")
                 for channel in _channel_candidates(self._preferred_channel):
                     chan_dir = self._profile_dir / f"profile_{channel or 'chromium'}"
                     chan_dir.mkdir(parents=True, exist_ok=True)

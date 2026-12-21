@@ -1,4 +1,4 @@
-name: CI (Windows)
+name: CI (Windows & macOS)
 
 on:
   push:
@@ -8,7 +8,11 @@ on:
 
 jobs:
   test-and-smoke:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -26,7 +30,7 @@ jobs:
 
       - name: Run unit and UI smoke tests
         env:
-          PYTHONPATH: ${{ github.workspace }}\src
+          PYTHONPATH: ${{ github.workspace }}/src
           QT_QPA_PLATFORM: offscreen
         run: |
           python -m unittest discover -s tests -v

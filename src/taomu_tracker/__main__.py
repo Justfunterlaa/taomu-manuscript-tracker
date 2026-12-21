@@ -6,7 +6,7 @@ import argparse
 import ctypes
 import sys
 
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QFont
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import QApplication
@@ -80,7 +80,8 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName(APP_NAME_ZH)
     app.setApplicationVersion(APP_VERSION)
     app.setQuitOnLastWindowClosed(False)
-    app.setFont(QFont("Microsoft YaHei UI", 10))
+    if sys.platform == "win32":
+        app.setFont(QFont("Microsoft YaHei UI", 10))
 
     if not args.smoke_test and _notify_existing_instance():
         return 0
@@ -93,6 +94,11 @@ def main(argv: list[str] | None = None) -> int:
 
     win = MainWindow(store, scheduler)
     server = None if args.smoke_test else _start_instance_server(win._restore_from_tray)
+    if sys.platform == "darwin":
+        # Clicking the macOS Dock icon restores the window when hidden in the menu bar.
+        app.applicationStateChanged.connect(
+            lambda st: win._restore_from_tray() if st == Qt.ApplicationState.ApplicationActive and not win.isVisible() else None
+        )
     if not args.minimized:
         win.show()
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pathlib
+import sys
 
 from PyQt6.QtCore import QThread, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QAction, QCloseEvent, QColor, QDesktopServices, QIcon, QPixmap
@@ -100,6 +101,10 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(1200, self._startup_hint)
 
     def _load_icon(self) -> QIcon:
+        if sys.platform == "darwin":
+            png = asset_path("taomu_256.png")
+            if png.exists():
+                return QIcon(str(png))
         ico = asset_path("taomu.ico")
         if ico.exists():
             return QIcon(str(ico))
@@ -562,8 +567,13 @@ class MainWindow(QMainWindow):
         form.addRow("自动轮询频率：", self._interval_combo)
 
         self._browser_combo = QComboBox()
+        auto_label = (
+            "自动选择（优先本机 Chrome，其次 Edge / Chromium）"
+            if sys.platform == "darwin"
+            else "自动选择（优先本机 Edge，其次 Chrome / Chromium）"
+        )
         for val, label in (
-            ("auto", "自动选择（优先本机 Edge，其次 Chrome / Chromium）"),
+            ("auto", auto_label),
             ("msedge", "Microsoft Edge"),
             ("chrome", "Google Chrome"),
             ("chromium", "Playwright Chromium"),
@@ -576,8 +586,13 @@ class MainWindow(QMainWindow):
         self._theme_combo.addItem("午夜靛蓝暗色", "dark")
         form.addRow("界面主题：", self._theme_combo)
 
-        self._notify_cb = QCheckBox("稿件状态变化时发送 Windows 桌面通知")
-        self._tray_cb = QCheckBox("点击窗口关闭按钮时最小化到系统托盘继续后台查询")
+        tray_label = (
+            "点击窗口关闭按钮时隐藏至顶部菜单栏继续后台查询"
+            if sys.platform == "darwin"
+            else "点击窗口关闭按钮时最小化到系统托盘继续后台查询"
+        )
+        self._notify_cb = QCheckBox("稿件状态变化时发送系统桌面通知")
+        self._tray_cb = QCheckBox(tray_label)
         self._headless_cb = QCheckBox("定时查询时使用无头静默模式（不推荐：IEEE / ScholarOne / MDPI 等常拦截无头模式）")
         form.addRow("桌面通知：", self._notify_cb)
         form.addRow("后台常驻：", self._tray_cb)
@@ -635,7 +650,7 @@ class MainWindow(QMainWindow):
 
         self._resend_key_edit = QLineEdit()
         self._resend_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self._resend_key_edit.setPlaceholderText("填写 re_ 开头的 Resend API Key（本机 DPAPI 加密保存）")
+        self._resend_key_edit.setPlaceholderText("填写 re_ 开头的 Resend API Key（本机加密保存）")
         rform.addRow("Resend API Key：", self._resend_key_edit)
 
         self._resend_from_edit = QLineEdit(RESEND_DEFAULT_FROM)
@@ -683,7 +698,7 @@ class MainWindow(QMainWindow):
 
         self._email_pwd_edit = QLineEdit()
         self._email_pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self._email_pwd_edit.setPlaceholderText("SMTP 授权码 / 应用专用密码（本机 DPAPI 加密保存，留空则保持不变）")
+        self._email_pwd_edit.setPlaceholderText("SMTP 授权码 / 应用专用密码（本机加密保存，留空则保持不变）")
         eform.addRow("邮箱授权码：", self._email_pwd_edit)
         elayout.addWidget(self._smtp_panel)
 
@@ -930,7 +945,7 @@ class MainWindow(QMainWindow):
         has_rkey = bool(cfg.get("resend_api_key_enc", ""))
         self._resend_key_edit.setText("")
         self._resend_key_edit.setPlaceholderText(
-            "已本机加密保存（留空则保持原 API Key 不变）" if has_rkey else "填写 re_ 开头的 Resend API Key（本机 DPAPI 加密保存）"
+            "已本机加密保存（留空则保持原 API Key 不变）" if has_rkey else "填写 re_ 开头的 Resend API Key（本机加密保存）"
         )
 
         pidx = self._email_preset_combo.findData(str(cfg.get("email_preset", "qq")))
@@ -948,7 +963,7 @@ class MainWindow(QMainWindow):
         has_pwd = bool(cfg.get("email_password_enc", ""))
         self._email_pwd_edit.setText("")
         self._email_pwd_edit.setPlaceholderText(
-            "已本机加密保存（留空则保持原授权码不变）" if has_pwd else "SMTP 授权码 / 应用专用密码（本机 DPAPI 加密保存）"
+            "已本机加密保存（留空则保持原授权码不变）" if has_pwd else "SMTP 授权码 / 应用专用密码（本机加密保存）"
         )
         self._on_email_provider_changed(0)
 
@@ -1288,7 +1303,11 @@ class MainWindow(QMainWindow):
                 self._tray_notified_once = True
                 self._tray.showMessage(
                     APP_NAME_ZH,
-                    "程序已最小化到右下角系统托盘继续后台追踪，右键托盘图标可彻底退出。",
+                    (
+                        "程序已隐藏到顶部菜单栏继续后台追踪，点击 Dock 或菜单栏图标可随时恢复。"
+                        if sys.platform == "darwin"
+                        else "程序已最小化到右下角系统托盘继续后台追踪，右键托盘图标可彻底退出。"
+                    ),
                     self._app_icon,
                     4000,
                 )

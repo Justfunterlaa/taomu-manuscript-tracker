@@ -1,9 +1,14 @@
-"""Tests for DPAPI + AES-256-GCM SecretVault, SQLite diffing, Markdown export, and backup."""
+"""Tests for SecretVault, SQLite diffing, Markdown export, backup, and cross-platform paths."""
 
+import os
 import pathlib
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
+from taomu_tracker.core import browser as browser_mod
+from taomu_tracker.core import paths as paths_mod
 from taomu_tracker.core.crypto import SecretVault, open_backup, seal_backup
 from taomu_tracker.core.models import CheckResult, ParsedManuscript, Stage
 from taomu_tracker.core.storage import TrackerStore
@@ -106,6 +111,28 @@ class TestCryptoAndStorage(unittest.TestCase):
             self.assertIsNotNone(restored_acct)
             self.assertEqual(restored_acct.password, "my-secret-password")
             self.assertEqual(len(store2.get_history(updated.uid)), 2)
+
+    def test_cross_platform_paths_and_macos_assets(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = pathlib.Path(td)
+            with mock.patch.dict(os.environ, {"TAOMU_DATA_DIR": ""}, clear=False):
+                with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(
+                    pathlib.Path, "home", return_value=fake_home
+                ):
+                    mac_data = paths_mod.data_dir()
+                    self.assertEqual(
+                        mac_data,
+                        fake_home / "Library" / "Application Support" / "TaomuManuscriptTracker",
+                    )
+                    self.assertTrue(mac_data.is_dir())
+                    self.assertEqual(browser_mod._channel_candidates("auto")[0], "chrome")
+
+                with mock.patch.object(sys, "platform", "win32"):
+                    self.assertEqual(browser_mod._channel_candidates("auto")[0], "msedge")
+
+        icns_file = paths_mod.asset_path("taomu.icns")
+        self.assertTrue(icns_file.exists(), "macOS .icns icon must be present in assets/")
+        self.assertEqual(icns_file.read_bytes()[:4], b"icns")
 
 
 if __name__ == "__main__":

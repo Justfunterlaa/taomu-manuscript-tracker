@@ -99,6 +99,11 @@ class SecretVault:
         key = os.urandom(32)
         wrapped = _dpapi_protect(key)
         self._key_file.write_bytes(wrapped)
+        if sys.platform != "win32":
+            try:
+                os.chmod(self._key_file, 0o600)
+            except OSError:
+                pass
         self._key = key
         return key
 

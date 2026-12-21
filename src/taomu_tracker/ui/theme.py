@@ -4,7 +4,7 @@ from __future__ import annotations
 
 LIGHT_QSS = """
 * {
-    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    font-family: "PingFang SC", "Microsoft YaHei UI", "Segoe UI", -apple-system, sans-serif;
     font-size: 13px;
 }
 
@@ -217,7 +217,7 @@ QScrollArea, QWidget#ScrollHost {
 
 DARK_QSS = """
 * {
-    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    font-family: "PingFang SC", "Microsoft YaHei UI", "Segoe UI", -apple-system, sans-serif;
     font-size: 13px;
 }
 
