@@ -31,6 +31,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "language": "zh",
     "browser_channel": "auto",
     "headless_poll": False,
+    "email_notify_enabled": False,
+    "email_preset": "qq",
+    "email_smtp_host": "smtp.qq.com",
+    "email_smtp_port": 465,
+    "email_use_ssl": True,
+    "email_sender": "",
+    "email_recipient": "",
+    "email_password_enc": "",
 }
 
 
@@ -153,6 +161,19 @@ class TrackerStore:
                         (k, json.dumps(v, ensure_ascii=False)),
                     )
         return self.get_settings()
+
+    def get_email_password(self) -> str:
+        enc = str(self.get_settings().get("email_password_enc", ""))
+        if not enc:
+            return ""
+        try:
+            return self._vault.decrypt_str(enc)
+        except Exception:
+            return ""
+
+    def set_email_password(self, password: str) -> None:
+        token = self._vault.encrypt_str(password) if password else ""
+        self.save_settings({"email_password_enc": token})
 
     # ───────────────────────── Accounts ─────────────────────────
 

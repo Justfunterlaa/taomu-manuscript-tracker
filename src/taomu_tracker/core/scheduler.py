@@ -10,6 +10,7 @@ from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
 from ..adapters import get_adapter
 from .browser import BrowserSessionManager, InteractiveLoginResult
 from .models import CheckResult, PortalAccount, StatusChange
+from .notifier import send_changes_async
 from .storage import TrackerStore
 
 
@@ -208,6 +209,7 @@ class PollScheduler(QObject):
         changes = self._store.apply_check_result(res)
         self.account_updated.emit(res, changes)
         if changes:
+            send_changes_async(self._store, changes)
             self.status_changes_detected.emit(changes)
         return len(parsed)
 
@@ -238,6 +240,7 @@ class PollScheduler(QObject):
     def _on_account_finished(self, result: CheckResult, changes: list[StatusChange]) -> None:
         self.account_updated.emit(result, changes)
         if changes:
+            send_changes_async(self._store, changes)
             self.status_changes_detected.emit(changes)
 
     def _on_all_finished(self) -> None:

@@ -32,6 +32,11 @@ def asset_path(name: str) -> pathlib.Path:
     return project_root() / "assets" / name
 
 
+def publisher_logo_path(adapter_id: str) -> pathlib.Path:
+    """Resolve a publisher logo PNG inside assets/publishers/."""
+    return asset_path(f"publishers/{adapter_id}.png")
+
+
 def data_dir() -> pathlib.Path:
     """Return the writable data directory, overridable via TAOMU_DATA_DIR."""
     override = os.environ.get("TAOMU_DATA_DIR", "").strip()

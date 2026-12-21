@@ -38,7 +38,7 @@ class Stage(str, Enum):
     def label_en(self) -> str:
         return {
             Stage.SUBMITTED: "Submitted",
-            Stage.EDITORIAL: "Editorial",
+            Stage.EDITORIAL: "With Editor",
             Stage.UNDER_REVIEW: "Under Review",
             Stage.DECISION: "Decision",
             Stage.REVISION: "Revision",
@@ -47,6 +47,10 @@ class Stage(str, Enum):
             Stage.WITHDRAWN: "Withdrawn",
             Stage.UNKNOWN: "Other",
         }[self]
+
+    @property
+    def label_bilingual(self) -> str:
+        return f"{self.label_zh} ({self.label_en})"
 
     @property
     def is_active(self) -> bool:

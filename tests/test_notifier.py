@@ -1,0 +1,95 @@
+"""Tests for SMTP email notification builder, config persistence, and delivery."""
+
+import pathlib
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+from taomu_tracker.core.crypto import SecretVault
+from taomu_tracker.core.models import ManuscriptRecord, Stage, StatusChange
+from taomu_tracker.core.notifier import (
+    EmailConfig,
+    build_change_email,
+    load_email_config,
+    send_smtp_email,
+)
+from taomu_tracker.core.storage import TrackerStore
+
+
+class TestEmailNotifier(unittest.TestCase):
+    def test_build_change_email_content(self):
+        rec = ManuscriptRecord(
+            uid="ms_test1",
+            account_id="acc_1",
+            adapter_id="ieee_portal",
+            journal="IEEE TNNLS",
+            manuscript_id="TNNLS-2026-P-53338",
+            title="Multi-Robot Task Planning",
+            raw_status="Under Review",
+            stage=Stage.UNDER_REVIEW,
+        )
+        msg = build_change_email(
+            [StatusChange(manuscript=rec, old_status="With Editor", new_status="Under Review")],
+            "sender@qq.com",
+            "dest@qq.com",
+        )
+        self.assertIn("IEEE TNNLS", msg["Subject"])
+        self.assertIn("Under Review", msg["Subject"])
+        self.assertEqual(msg["To"], "dest@qq.com")
+        plain = msg.get_body(preferencelist=("plain",)).get_content()
+        html = msg.get_body(preferencelist=("html",)).get_content()
+        self.assertIn("With Editor -> Under Review", plain)
+        self.assertIn("外审中 (Under Review)", html)
+
+    def test_encrypted_email_password_persistence(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+            store = TrackerStore(p / "mail.db", SecretVault(p / "v.key"))
+            store.save_settings(
+                {
+                    "email_notify_enabled": True,
+                    "email_smtp_host": "smtp.qq.com",
+                    "email_smtp_port": 465,
+                    "email_use_ssl": True,
+                    "email_sender": "me@qq.com",
+                    "email_recipient": "me@qq.com",
+                }
+            )
+            store.set_email_password("authcode-16chars")
+            raw_enc = store.get_settings()["email_password_enc"]
+            self.assertNotIn("authcode", raw_enc)
+            cfg = load_email_config(store)
+            self.assertTrue(cfg.is_ready())
+            self.assertEqual(cfg.password, "authcode-16chars")
+
+    @patch("taomu_tracker.core.notifier.smtplib.SMTP_SSL")
+    def test_send_smtp_ssl(self, mock_ssl):
+        server = MagicMock()
+        mock_ssl.return_value.__enter__.return_value = server
+        cfg = EmailConfig(
+            enabled=True,
+            smtp_host="smtp.qq.com",
+            smtp_port=465,
+            use_ssl=True,
+            sender="me@qq.com",
+            password="secret",
+            recipient="me@qq.com",
+        )
+        rec = ManuscriptRecord(
+            uid="ms_test2",
+            account_id="acc_1",
+            adapter_id="ieee_portal",
+            journal="IEEE TII",
+            manuscript_id="TII-26-11292",
+            title="Iterative Learning Control",
+            raw_status="Accepted",
+            stage=Stage.ACCEPTED,
+        )
+        msg = build_change_email([StatusChange(manuscript=rec, old_status="Under Review", new_status="Accepted")], cfg.sender, cfg.recipient)
+        send_smtp_email(cfg, msg)
+        server.login.assert_called_once_with("me@qq.com", "secret")
+        server.send_message.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,208 @@
+"""SMTP email notification engine for manuscript status transitions (SSL & STARTTLS)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from email.message import EmailMessage
+from html import escape
+import smtplib
+import ssl
+import threading
+from typing import TYPE_CHECKING
+
+from .. import APP_NAME_ZH, APP_VERSION
+from .models import StatusChange
+
+if TYPE_CHECKING:
+    from .storage import TrackerStore
+
+
+@dataclass(frozen=True)
+class SmtpPreset:
+    id: str
+    label: str
+    host: str
+    port: int
+    use_ssl: bool
+    hint: str
+
+
+SMTP_PRESETS: tuple[SmtpPreset, ...] = (
+    SmtpPreset("qq", "QQ 邮箱 (smtp.qq.com : 465 SSL)", "smtp.qq.com", 465, True, "请填写 QQ 邮箱设置中生成的 16 位 SMTP 授权码，而非 QQ 登录密码。"),
+    SmtpPreset("163", "网易 163 邮箱 (smtp.163.com : 465 SSL)", "smtp.163.com", 465, True, "请填写 163 邮箱 POP3/SMTP 授权码。"),
+    SmtpPreset("gmail", "Gmail (smtp.gmail.com : 465 SSL)", "smtp.gmail.com", 465, True, "需在 Google 账号开启两步验证后生成 16 位应用专用密码（App Password）。"),
+    SmtpPreset("outlook", "Outlook / Office 365 (587 STARTTLS)", "smtp.office365.com", 587, False, "使用 STARTTLS（587 端口），部分高校邮箱需开启 SMTP AUTH。"),
+    SmtpPreset("custom", "自定义 SMTP 服务器", "", 465, True, "手动填写高校或企业邮箱的 SMTP 服务器地址与端口。"),
+)
+
+SMTP_PRESET_MAP: dict[str, SmtpPreset] = {p.id: p for p in SMTP_PRESETS}
+
+
+@dataclass
+class EmailConfig:
+    enabled: bool
+    smtp_host: str
+    smtp_port: int
+    use_ssl: bool
+    sender: str
+    password: str
+    recipient: str
+
+    def is_ready(self) -> bool:
+        return bool(self.smtp_host.strip() and self.sender.strip() and self.password and self.recipient.strip())
+
+
+def build_change_email(changes: list[StatusChange], sender: str, recipient: str) -> EmailMessage:
+    """Construct a clean multipart (plain + HTML) email summarizing manuscript status transitions."""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    first = changes[0].manuscript
+    if len(changes) == 1:
+        subject = f"[{APP_NAME_ZH}] 状态更新：{first.journal} -> {changes[0].new_status}"
+    else:
+        subject = f"[{APP_NAME_ZH}] {len(changes)} 篇稿件状态有更新（{first.journal} 等）"
+
+    plain_lines = [
+        f"{APP_NAME_ZH} 检测到以下稿件状态变动（{now_str}）：",
+        "",
+    ]
+    html_rows: list[str] = []
+    for ch in changes:
+        m = ch.manuscript
+        stage_txt = m.stage.label_bilingual
+        mid_txt = f" [{m.manuscript_id}]" if m.manuscript_id else ""
+        if ch.is_new:
+            transition_plain = f"新收录：{ch.new_status} ({stage_txt})"
+            transition_html = (
+                f"<span style='color:#166534;font-weight:600;'>新收录</span>："
+                f"<strong>{escape(ch.new_status)}</strong>"
+            )
+        else:
+            transition_plain = f"{ch.old_status} -> {ch.new_status} ({stage_txt})"
+            transition_html = (
+                f"<span style='color:#6B7280;'>{escape(ch.old_status)}</span>"
+                f" &rarr; "
+                f"<strong style='color:#C85A3A;'>{escape(ch.new_status)}</strong>"
+            )
+        plain_lines.append(f"- {m.journal}{mid_txt}")
+        plain_lines.append(f"  标题：{m.title}")
+        plain_lines.append(f"  状态：{transition_plain}")
+        plain_lines.append("")
+
+        html_rows.append(
+            f"""
+            <tr>
+              <td style="padding:14px 16px;border-bottom:1px solid #ECE8E0;">
+                <div style="font-size:12px;color:#64748B;margin-bottom:4px;">
+                  <strong>{escape(m.journal)}</strong>{escape(mid_txt)}
+                  &nbsp;&nbsp;
+                  <span style="background:#F1F5F9;color:{m.stage.color_hex};padding:2px 8px;border-radius:10px;font-weight:600;">
+                    {escape(stage_txt)}
+                  </span>
+                </div>
+                <div style="font-size:14px;font-weight:600;color:#1E293B;margin-bottom:6px;">{escape(m.title)}</div>
+                <div style="font-size:13px;color:#334155;">{transition_html}</div>
+              </td>
+            </tr>
+            """
+        )
+
+    html_body = f"""<!doctype html>
+<html>
+<body style="margin:0;padding:24px;background:#F7F6F3;font-family:'Microsoft YaHei','Segoe UI',sans-serif;">
+  <table width="100%" cellpadding="0" cellspacing="0" style="max-width:640px;margin:0 auto;background:#FFFFFF;border:1px solid #E5E1D8;border-radius:12px;overflow:hidden;">
+    <tr>
+      <td style="background:#1E293B;color:#FFFFFF;padding:18px 20px;">
+        <div style="font-size:17px;font-weight:700;">{APP_NAME_ZH} · 稿件状态变更提醒</div>
+        <div style="font-size:12px;color:#CBD5E1;margin-top:4px;">检测时间：{now_str}，共 {len(changes)} 条更新</div>
+      </td>
+    </tr>
+    {''.join(html_rows)}
+    <tr>
+      <td style="padding:12px 20px;font-size:11px;color:#94A3B8;background:#FAF9F6;">
+        本邮件由本机运行的 {APP_NAME_ZH} v{APP_VERSION} 直接通过您配置的 SMTP 邮箱发送。
+      </td>
+    </tr>
+  </table>
+</body>
+</html>"""
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = sender.strip()
+    msg["To"] = recipient.strip()
+    msg.set_content("\n".join(plain_lines))
+    msg.add_alternative(html_body, subtype="html")
+    return msg
+
+
+def build_test_email(sender: str, recipient: str) -> EmailMessage:
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    msg = EmailMessage()
+    msg["Subject"] = f"[{APP_NAME_ZH}] 邮件提醒配置测试成功"
+    msg["From"] = sender.strip()
+    msg["To"] = recipient.strip()
+    msg.set_content(
+        f"你好！这是一封来自 {APP_NAME_ZH} v{APP_VERSION} 的测试邮件。\n"
+        f"发送时间：{now_str}\n\n"
+        "当你的投稿状态发生变更（例如进入 Under Review、Decision in Process、Revision 或 Accepted）时，"
+        "软件会自动向此邮箱发送通知。"
+    )
+    return msg
+
+
+def send_smtp_email(config: EmailConfig, msg: EmailMessage, timeout: int = 15) -> None:
+    """Deliver an EmailMessage using configured SMTP SSL or STARTTLS."""
+    if not config.is_ready():
+        raise ValueError("邮件配置不完整，请填写 SMTP 服务器、发件邮箱、授权码与收件邮箱。")
+    host = config.smtp_host.strip()
+    port = int(config.smtp_port)
+    ctx = ssl.create_default_context()
+    if config.use_ssl:
+        with smtplib.SMTP_SSL(host, port, timeout=timeout, context=ctx) as server:
+            server.login(config.sender.strip(), config.password)
+            server.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=timeout) as server:
+            server.ehlo()
+            server.starttls(context=ctx)
+            server.ehlo()
+            server.login(config.sender.strip(), config.password)
+            server.send_message(msg)
+
+
+def send_test_email(config: EmailConfig) -> None:
+    msg = build_test_email(config.sender, config.recipient)
+    send_smtp_email(config, msg)
+
+
+def load_email_config(store: TrackerStore) -> EmailConfig:
+    cfg = store.get_settings()
+    return EmailConfig(
+        enabled=bool(cfg.get("email_notify_enabled", False)),
+        smtp_host=str(cfg.get("email_smtp_host", "")),
+        smtp_port=int(cfg.get("email_smtp_port", 465)),
+        use_ssl=bool(cfg.get("email_use_ssl", True)),
+        sender=str(cfg.get("email_sender", "")),
+        password=store.get_email_password(),
+        recipient=str(cfg.get("email_recipient", "")),
+    )
+
+
+def send_changes_async(store: TrackerStore, changes: list[StatusChange]) -> None:
+    """Dispatch a status-change notification email off the UI thread if email alerts are enabled."""
+    if not changes:
+        return
+    config = load_email_config(store)
+    if not config.enabled or not config.is_ready():
+        return
+
+    def _job() -> None:
+        try:
+            msg = build_change_email(changes, config.sender, config.recipient)
+            send_smtp_email(config, msg)
+            store.add_log("info", "邮件提醒", f"已向 {config.recipient} 发送 {len(changes)} 条状态更新邮件")
+        except Exception as exc:
+            store.add_log("error", "邮件提醒", f"状态提醒邮件发送失败：{exc}")
+
+    threading.Thread(target=_job, daemon=True).start()

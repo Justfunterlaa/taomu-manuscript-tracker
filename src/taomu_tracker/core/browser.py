@@ -231,9 +231,24 @@ class BrowserSessionManager:
                     except Exception:
                         pass
 
+                ieee_switched_signin = False
                 tick = 0
                 while ctx.pages:
                     tick += 1
+                    # IEEE Author Portal lands unauthenticated users on "Create an IEEE Account";
+                    # click its "Sign In" link once so the user lands directly on the login form.
+                    if not ieee_switched_signin:
+                        for p in list(ctx.pages):
+                            try:
+                                if "showcreateaccount.html" in (p.url or "").lower():
+                                    loc = p.locator("a:has-text('Sign In'):visible").first
+                                    if loc.count() > 0:
+                                        loc.click(timeout=2000)
+                                        ieee_switched_signin = True
+                                        break
+                            except Exception:
+                                pass
+
                     forced = self._live_scan_event.is_set()
                     if forced:
                         self._live_scan_event.clear()

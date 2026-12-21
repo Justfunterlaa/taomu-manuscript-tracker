@@ -3,17 +3,21 @@
     Build the standalone Windows desktop package for Taomu Manuscript Tracker.
 #>
 param(
-    [string]$Version = "1.1.1"
+    [string]$Version = "1.2.0"
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
-Write-Host "==> Verifying brand assets..."
+Write-Host "==> Verifying brand and publisher logo assets..."
 if (-not (Test-Path "$Root\assets\taomu.ico")) {
     python "$Root\scripts\generate_brand_assets.py"
     if ($LASTEXITCODE -ne 0) { throw "Failed to generate brand assets" }
+}
+if (-not (Test-Path "$Root\assets\publishers\ieee_portal.png")) {
+    python "$Root\scripts\generate_publisher_logos.py"
+    if ($LASTEXITCODE -ne 0) { throw "Failed to generate publisher logos" }
 }
 
 Write-Host "==> Running unit tests..."

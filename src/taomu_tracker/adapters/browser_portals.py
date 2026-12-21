@@ -1,57 +1,29 @@
 """
-Browser-session adapters with verified live URLs, redirect stabilization,
-human-verification detection, journal quick-presets, and passive interactive capture.
+Zero-password browser-session adapters with verified live URLs, redirect stabilization,
+human-verification detection, journal presets, and live interactive page capture.
+
+No adapter ever collects, stores, or auto-fills portal credentials: users sign in
+directly inside the real desktop browser window (supporting Email, ORCID, SSO, 2FA).
 """
 
 from __future__ import annotations
 
+from html import unescape
 import re
 from typing import Callable
+from urllib.parse import urljoin
 
 from playwright.sync_api import Page
 
 from ..core.browser import BrowserSessionManager, collect_frame_snapshots, wait_for_stable_page
 from ..core.models import CheckResult, ParsedManuscript, PortalAccount, Stage
 from ..core.normalize import classify_stage, clean_text, normalize_date
-from html import unescape
-from urllib.parse import urljoin
 from .base import AdapterField, AdapterMeta, BasePortalAdapter, JournalPreset
 from .table_extractor import (
     extract_manuscripts_from_html,
     looks_like_challenge_page,
     looks_like_login_page,
 )
-
-
-def _attempt_form_fill(page: Page, username: str, password: str) -> bool:
-    """Best-effort generic login form filler when the user explicitly saved credentials."""
-    if not username or not password:
-        return False
-    try:
-        pwd_loc = page.locator("input[type='password']:visible").first
-        if pwd_loc.count() == 0:
-            return False
-        user_loc = page.locator(
-            "input[type='email']:visible, input[name*='user' i]:visible, "
-            "input[name*='login' i]:visible, input[id*='user' i]:visible, "
-            "input[type='text']:visible"
-        ).first
-        if user_loc.count() == 0:
-            return False
-        user_loc.fill(username, timeout=4000)
-        pwd_loc.fill(password, timeout=4000)
-        submit = page.locator(
-            "button[type='submit']:visible, input[type='submit']:visible, "
-            "button:has-text('Sign in'):visible, button:has-text('Log in'):visible, "
-            "button:has-text('Login'):visible"
-        ).first
-        if submit.count() > 0:
-            submit.click(timeout=5000)
-        else:
-            pwd_loc.press("Enter")
-        return True
-    except Exception:
-        return False
 
 
 def _dedupe_manuscripts(items: list[ParsedManuscript]) -> list[ParsedManuscript]:
@@ -88,21 +60,10 @@ _PAPER_TYPES = {
 def extract_rex_manuscripts(html: str, default_journal: str, base_url: str = "") -> list[ParsedManuscript]:
     """
     Precision parser for Atypon Research Exchange dashboards (IEEE Author Portal, Wiley ReX).
-
-    Each card presents:
-      <Journal Name>
-      <Article Type> (e.g., Regular Paper)
-      <Manuscript Title>
-      Submission Status   <Status>
-      Manuscript ID       <ID>
-      Submitted On        <Date by Author>
-      Submission Started  <Date by Author>
-      [Submission overview ->]
     """
     if not html or ("submission status" not in html.lower() and "manuscript id" not in html.lower()):
         return []
 
-    # Preserve submission overview hrefs in order if present
     overview_hrefs = [
         urljoin(base_url, unescape(m.group(1))) if base_url else unescape(m.group(1))
         for m in re.finditer(
@@ -113,7 +74,12 @@ def extract_rex_manuscripts(html: str, default_journal: str, base_url: str = "")
     ]
 
     cleaned = re.sub(r"<(script|style|noscript|svg)[^>]*>.*?</\1>", "\n", html, flags=re.IGNORECASE | re.DOTALL)
-    cleaned = re.sub(r"</?(div|section|article|li|tr|td|th|dt|dd|p|h[1-6]|br|span)[^>]*>", "\n", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"</?(div|section|article|li|tr|td|th|dt|dd|p|h[1-6]|br|span)[^>]*>",
+        "\n",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
     cleaned = unescape(re.sub(r"<[^>]+>", " ", cleaned))
     lines = [clean_text(ln) for ln in cleaned.splitlines()]
     lines = [ln for ln in lines if ln]
@@ -126,7 +92,6 @@ def extract_rex_manuscripts(html: str, default_journal: str, base_url: str = "")
         mid = ""
         submitted = ""
 
-        # Parse label/value pairs right after "Submission Status"
         end_scan = anchor_indices[card_idx + 1] if card_idx + 1 < len(anchor_indices) else min(len(lines), pos + 18)
         i = pos
         while i < end_scan:
@@ -149,7 +114,6 @@ def extract_rex_manuscripts(html: str, default_journal: str, base_url: str = "")
         if not status:
             continue
 
-        # Look backwards up to 8 lines (stopping at previous card's "Submission overview") for Journal & Title
         back_limit = max(0, pos - 8)
         if card_idx > 0:
             back_limit = max(back_limit, anchor_indices[card_idx - 1] + 2)
@@ -171,9 +135,7 @@ def extract_rex_manuscripts(html: str, default_journal: str, base_url: str = "")
                 )
             ):
                 break
-            if low in _PAPER_TYPES:
-                continue
-            if len(cand) < 4:
+            if low in _PAPER_TYPES or len(cand) < 4:
                 continue
             header_lines.append(cand)
         header_lines.reverse()
@@ -205,16 +167,12 @@ def extract_rex_manuscripts(html: str, default_journal: str, base_url: str = "")
 
 
 def _extract_cards_from_html(html: str, default_journal: str, base_url: str = "") -> list[ParsedManuscript]:
-    """
-    Lightweight pure-Python fallback extractor for modern SPA pages (IEEE ReX, Springer Nature,
-    Wiley, MDPI) when captured passively from HTML snapshots without a live DOM.
-    """
+    """Pure-Python fallback extractor for modern SPA pages."""
     if not html:
         return []
-    # Strip scripts/styles and split blocks cleanly
     cleaned = re.sub(r"<(script|style|noscript|svg)[^>]*>.*?</\1>", "\n", html, flags=re.IGNORECASE | re.DOTALL)
     cleaned = re.sub(r"</?(div|section|article|li|tr|p|h[1-6]|br)[^>]*>", "\n", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = unescape(re.sub(r"<[^>]+>", " ", cleaned))
     lines = [clean_text(ln) for ln in cleaned.splitlines()]
     lines = [ln for ln in lines if ln]
 
@@ -232,7 +190,9 @@ def _extract_cards_from_html(html: str, default_journal: str, base_url: str = ""
                 continue
             if not mid and len(w) <= 45 and id_re.search(w):
                 mid = id_re.search(w).group(1)  # type: ignore[union-attr]
-            elif not sub_date and re.search(r"\b20\d{2}[-/]\d{1,2}[-/]\d{1,2}\b|\b\d{1,2}\s+[A-Za-z]{3}\s+20\d{2}\b", w):
+            elif not sub_date and re.search(
+                r"\b20\d{2}[-/]\d{1,2}[-/]\d{1,2}\b|\b\d{1,2}\s+[A-Za-z]{3}\s+20\d{2}\b", w
+            ):
                 sub_date = normalize_date(w)
             elif len(w) > len(title) and 18 <= len(w) <= 240 and classify_stage(w) == Stage.UNKNOWN:
                 title = w
@@ -251,7 +211,7 @@ def _extract_cards_from_html(html: str, default_journal: str, base_url: str = ""
 
 
 def _card_js_extractor(page: Page, default_journal: str) -> list[ParsedManuscript]:
-    """DOM card extractor for modern SPA portals (IEEE Author Portal, Springer Nature, MDPI, Wiley)."""
+    """DOM card extractor fallback for modern SPA portals."""
     script = """
     () => {
       const cards = Array.from(document.querySelectorAll(
@@ -316,16 +276,16 @@ def _poll_browser_portal(
     browser: BrowserSessionManager,
     *,
     target_url: str,
-    headless: bool = True,
+    headless: bool = False,
     post_load_hook: Callable[[Page], None] | None = None,
     use_card_extractor: bool = False,
 ) -> CheckResult:
-    """Shared read-only browser workflow resilient to SSO redirect chains and verification gates."""
+    """Pure read-only session check: never auto-fills forms; asks the user to sign in via webpage when expired."""
     if not target_url:
         return CheckResult(
             account_id=account.id,
             ok=False,
-            message="请先填写具体的期刊投稿网址，或点击「浏览器登录」进入作者稿件页。",
+            message="请先填写该期刊的投稿网址，再点击「打开网页登录」。",
         )
 
     with browser.open_context(headless=headless, minimized=(not headless)) as ctx:
@@ -348,27 +308,16 @@ def _poll_browser_portal(
                 account_id=account.id,
                 ok=False,
                 needs_login=True,
-                message="该平台启用了安全校验或防机器人验证，请点击「浏览器登录」在可见窗口完成验证并打开稿件页。",
+                message="该平台触发了安全校验，请点击「打开网页登录」在浏览器窗口中完成验证并查看稿件页。",
             )
 
         if looks_like_login_page(html, cur_url, title):
-            if account.username and account.password:
-                if _attempt_form_fill(page, account.username, account.password):
-                    cur_url, title, html = wait_for_stable_page(page, max_wait_s=15.0)
-            if looks_like_challenge_page(html, cur_url, title):
-                return CheckResult(
-                    account_id=account.id,
-                    ok=False,
-                    needs_login=True,
-                    message="登录过程触发了站点人机验证，请点击「浏览器登录」在可见窗口手动完成。",
-                )
-            if looks_like_login_page(html, cur_url, title):
-                return CheckResult(
-                    account_id=account.id,
-                    ok=False,
-                    needs_login=True,
-                    message="当前尚未登录该平台，请点击「浏览器登录」在弹出的 Edge 窗口完成一次登录。",
-                )
+            return CheckResult(
+                account_id=account.id,
+                ok=False,
+                needs_login=True,
+                message="会话未登录或已过期，请点击「打开网页登录」在弹出的网页中完成登录。",
+            )
 
         if post_load_hook is not None:
             try:
@@ -378,11 +327,9 @@ def _poll_browser_portal(
                 pass
 
         manuscripts: list[ParsedManuscript] = []
-        # 1. Precision Research Exchange parser (IEEE Author Portal / Wiley ReX)
         if use_card_extractor:
             manuscripts.extend(extract_rex_manuscripts(html, account.display_name, base_url=cur_url))
 
-        # 2. Classic HTML tables across all frames (ScholarOne / Editorial Manager / PaperPlaza / OJS)
         if not manuscripts:
             for doc_url, doc_html in collect_frame_snapshots(page):
                 found = extract_manuscripts_from_html(
@@ -392,7 +339,6 @@ def _poll_browser_portal(
                 )
                 manuscripts.extend(found)
 
-        # 3. Generic SPA card DOM fallback
         if not manuscripts and use_card_extractor:
             manuscripts.extend(_card_js_extractor(page, account.display_name))
 
@@ -401,7 +347,11 @@ def _poll_browser_portal(
             account_id=account.id,
             ok=True,
             manuscripts=deduped,
-            message=f"同步完成，共识别 {len(deduped)} 篇稿件" if deduped else "已登录但当前页未检测到稿件表格（可点「浏览器登录」切到作者稿件列表页）",
+            message=(
+                f"同步完成，共识别 {len(deduped)} 篇稿件"
+                if deduped
+                else "已登录但当前页未检测到稿件列表（可点「打开网页登录」切到作者稿件页）"
+            ),
         )
 
 
@@ -417,7 +367,7 @@ def _scholarone_navigate_author(page: Page) -> None:
 
 
 class _BaseBrowserAdapter(BasePortalAdapter):
-    """Adds passive HTML snapshot extraction after the user closes the interactive login browser."""
+    """Adds live and post-session HTML extraction from pages the user opened during webpage login."""
 
     use_card_fallback: bool = False
 
@@ -443,7 +393,7 @@ class _BaseBrowserAdapter(BasePortalAdapter):
 
 
 class IEEEAuthorPortalAdapter(_BaseBrowserAdapter):
-    """Tracks submissions on IEEE Author Portal (Research Exchange)."""
+    """Tracks submissions on IEEE Author Portal (Research Exchange) via direct webpage login."""
 
     use_card_fallback = True
     meta = AdapterMeta(
@@ -453,10 +403,11 @@ class IEEEAuthorPortalAdapter(_BaseBrowserAdapter):
         section="major",
         badge_text="IE",
         badge_color="#00629B",
-        summary="新版 IEEE 统一投稿看板，一次登录自动同步旗下新系统期刊稿件",
+        summary="新版 IEEE 统一投稿看板，点「网页登录」直接弹出官网登录，自动同步旗下期刊稿件",
         default_url="https://ieee.submission.researchexchange.com/submission/dashboard",
         supports_interactive_login=True,
-        help_text="点击「打开浏览器登录」，登录 IEEE 账号进入 My Submissions 看板后，软件会自动实时导入稿件，看到同步成功提示即可关闭浏览器。",
+        quick_connect=True,
+        help_text="无需在软件里填账号密码。直接弹出 IEEE 官方网页，登录后进入 My Submissions 即可实时同步稿件。",
         fields=(
             AdapterField(
                 key="portal_url",
@@ -464,12 +415,10 @@ class IEEEAuthorPortalAdapter(_BaseBrowserAdapter):
                 placeholder="https://ieee.submission.researchexchange.com/submission/dashboard",
                 required=True,
             ),
-            AdapterField(key="username", label="IEEE 邮箱（选填，推荐直接浏览器登录）"),
-            AdapterField(key="password", label="密码（选填，本机 DPAPI 加密）", secret=True),
         ),
     )
 
-    def check(self, account: PortalAccount, browser: BrowserSessionManager, *, headless: bool = True) -> CheckResult:
+    def check(self, account: PortalAccount, browser: BrowserSessionManager, *, headless: bool = False) -> CheckResult:
         return _poll_browser_portal(
             account,
             browser,
@@ -480,7 +429,7 @@ class IEEEAuthorPortalAdapter(_BaseBrowserAdapter):
 
 
 class ScholarOneAdapter(_BaseBrowserAdapter):
-    """Tracks IEEE and other publishers hosted on ScholarOne Manuscripts."""
+    """Tracks IEEE and other publishers hosted on ScholarOne Manuscripts via direct webpage login."""
 
     meta = AdapterMeta(
         id="scholarone",
@@ -492,7 +441,7 @@ class ScholarOneAdapter(_BaseBrowserAdapter):
         summary="IEEE TPAMI、TNNLS、TII、TMI、T-RO、T-ASE 以及 Wiley / Taylor & Francis 等",
         default_url="",
         supports_interactive_login=True,
-        help_text="ScholarOne 每个期刊有独立子网址。可在下方快捷选择常见 IEEE 期刊，或直接粘贴你的期刊投稿网址，再点「打开浏览器登录」进入 Author Center。",
+        help_text="从下方选择常用 IEEE 期刊或粘贴你的 ScholarOne 网址，然后直接弹出官方网页由你登录进入 Author Center。",
         presets=(
             JournalPreset("自定义 ScholarOne 网址（手动填写）", ""),
             JournalPreset("IEEE TPAMI (mc.manuscriptcentral.com/tpami-cs)", "https://mc.manuscriptcentral.com/tpami-cs", "IEEE TPAMI"),
@@ -511,12 +460,10 @@ class ScholarOneAdapter(_BaseBrowserAdapter):
                 placeholder="例如 https://mc.manuscriptcentral.com/tpami-cs",
                 required=True,
             ),
-            AdapterField(key="username", label="账号 / 邮箱（选填）"),
-            AdapterField(key="password", label="密码（选填，本机加密）", secret=True),
         ),
     )
 
-    def check(self, account: PortalAccount, browser: BrowserSessionManager, *, headless: bool = True) -> CheckResult:
+    def check(self, account: PortalAccount, browser: BrowserSessionManager, *, headless: bool = False) -> CheckResult:
         return _poll_browser_portal(
             account,
             browser,
@@ -527,7 +474,7 @@ class ScholarOneAdapter(_BaseBrowserAdapter):
 
 
 class SpringerNatureAdapter(_BaseBrowserAdapter):
-    """Tracks submissions on Springer Nature Submissions (SNAPP)."""
+    """Tracks submissions on Springer Nature Submissions (SNAPP) via direct webpage login."""
 
     use_card_fallback = True
     meta = AdapterMeta(
@@ -537,10 +484,11 @@ class SpringerNatureAdapter(_BaseBrowserAdapter):
         section="major",
         badge_text="SN",
         badge_color="#0F5288",
-        summary="Nature 系列、Scientific Reports、BMC 全系期刊 SNAPP 投稿平台",
+        summary="Nature 系列、Scientific Reports、BMC 全系期刊，点「网页登录」直达官网登录",
         default_url="https://submission.springernature.com/your-submissions",
         supports_interactive_login=True,
-        help_text="点击「打开浏览器登录」完成 Springer Nature 或 ORCID 登录，进入 Your Submissions 稿件列表后关闭浏览器即可同步。",
+        quick_connect=True,
+        help_text="无需填密码，直接弹出 Springer Nature 网页完成账号或 ORCID 登录，进入 Your Submissions 即自动同步。",
         fields=(
             AdapterField(
                 key="portal_url",
@@ -551,7 +499,7 @@ class SpringerNatureAdapter(_BaseBrowserAdapter):
         ),
     )
 
-    def check(self, account: PortalAccount, browser: BrowserSessionManager, *, headless: bool = True) -> CheckResult:
+    def check(self, account: PortalAccount, browser: BrowserSessionManager, *, headless: bool = False) -> CheckResult:
         return _poll_browser_portal(
             account,
             browser,
@@ -562,7 +510,7 @@ class SpringerNatureAdapter(_BaseBrowserAdapter):
 
 
 class WileyAdapter(_BaseBrowserAdapter):
-    """Tracks submissions on Wiley Research Exchange and Author Services."""
+    """Tracks submissions on Wiley Research Exchange and Author Services via direct webpage login."""
 
     use_card_fallback = True
     meta = AdapterMeta(
@@ -575,7 +523,7 @@ class WileyAdapter(_BaseBrowserAdapter):
         summary="Advanced Science、Advanced Functional Materials 等 Wiley 期刊",
         default_url="https://submission.wiley.com/",
         supports_interactive_login=True,
-        help_text="Wiley 新系统已迁至 submission.wiley.com（也支持 authors.wiley.com 作者中心），点击「打开浏览器登录」完成 Wiley CONNECT 登录即可。",
+        help_text="选择 Wiley Research Exchange 或 Author Services 入口后，直接弹出网页完成 Wiley CONNECT 登录即可。",
         presets=(
             JournalPreset("Wiley Research Exchange 投稿看板 (submission.wiley.com)", "https://submission.wiley.com/", "Wiley Research Exchange"),
             JournalPreset("Wiley Author Services 作者中心 (authors.wiley.com)", "https://authors.wiley.com/", "Wiley Author Services"),
@@ -590,7 +538,7 @@ class WileyAdapter(_BaseBrowserAdapter):
         ),
     )
 
-    def check(self, account: PortalAccount, browser: BrowserSessionManager, *, headless: bool = True) -> CheckResult:
+    def check(self, account: PortalAccount, browser: BrowserSessionManager, *, headless: bool = False) -> CheckResult:
         return _poll_browser_portal(
             account,
             browser,
@@ -601,7 +549,7 @@ class WileyAdapter(_BaseBrowserAdapter):
 
 
 class MDPIAdapter(_BaseBrowserAdapter):
-    """Tracks submissions on MDPI SuSy Author Dashboard."""
+    """Tracks submissions on MDPI SuSy Author Dashboard via direct webpage login."""
 
     use_card_fallback = True
     meta = AdapterMeta(
@@ -611,10 +559,11 @@ class MDPIAdapter(_BaseBrowserAdapter):
         section="major",
         badge_text="MD",
         badge_color="#2E5A88",
-        summary="Sensors、Applied Sciences、Remote Sensing 等 MDPI 全系期刊",
+        summary="Sensors、Applied Sciences、Remote Sensing 等 MDPI 全系期刊，直接网页登录",
         default_url="https://susy.mdpi.com/user/manuscripts/status",
         supports_interactive_login=True,
-        help_text="MDPI 开启了防爬虫保护，请直接点击「打开浏览器登录」在可见窗口完成登录并打开 Manuscripts Status 页，关闭窗口即自动同步。",
+        quick_connect=True,
+        help_text="无需填密码，直接弹出 MDPI SuSy 网页完成登录并查看 Manuscripts Status 页即可自动同步。",
         fields=(
             AdapterField(
                 key="portal_url",
@@ -625,7 +574,7 @@ class MDPIAdapter(_BaseBrowserAdapter):
         ),
     )
 
-    def check(self, account: PortalAccount, browser: BrowserSessionManager, *, headless: bool = True) -> CheckResult:
+    def check(self, account: PortalAccount, browser: BrowserSessionManager, *, headless: bool = False) -> CheckResult:
         return _poll_browser_portal(
             account,
             browser,
@@ -636,7 +585,7 @@ class MDPIAdapter(_BaseBrowserAdapter):
 
 
 class PaperPlazaAdapter(_BaseBrowserAdapter):
-    """Tracks IEEE CSS/RAS PaperCept and IFAC PaperPlaza submissions."""
+    """Tracks IEEE CSS/RAS PaperCept and IFAC PaperPlaza submissions via direct webpage login."""
 
     meta = AdapterMeta(
         id="paperplaza",
@@ -648,7 +597,7 @@ class PaperPlazaAdapter(_BaseBrowserAdapter):
         summary="IEEE TAC、TCST、L-CSS、CDC、ICRA、IROS 与 Automatica / IFAC",
         default_url="https://css.paperplaza.net/conferences/scripts/start.pl",
         supports_interactive_login=True,
-        help_text="直接从下方选择 IEEE CSS、IEEE RAS 或 IFAC 真实入口网址，点击「打开浏览器登录」输入 PIN 与密码即可。",
+        help_text="选择 IEEE CSS、IEEE RAS 或 IFAC 站点入口后，直接弹出网页输入你的 PIN 与密码登录即可。",
         presets=(
             JournalPreset("IEEE CSS PaperPlaza (TAC / TCST / L-CSS / CDC / ACC)", "https://css.paperplaza.net/conferences/scripts/start.pl", "IEEE CSS PaperPlaza"),
             JournalPreset("IEEE RAS PaperCept (RA-L / ICRA / IROS / CASE)", "https://ras.papercept.net/conferences/scripts/start.pl", "IEEE RAS PaperCept"),
@@ -661,12 +610,10 @@ class PaperPlazaAdapter(_BaseBrowserAdapter):
                 placeholder="https://css.paperplaza.net/conferences/scripts/start.pl",
                 required=True,
             ),
-            AdapterField(key="username", label="PIN（选填）"),
-            AdapterField(key="password", label="密码（选填，本机加密）", secret=True),
         ),
     )
 
-    def check(self, account: PortalAccount, browser: BrowserSessionManager, *, headless: bool = True) -> CheckResult:
+    def check(self, account: PortalAccount, browser: BrowserSessionManager, *, headless: bool = False) -> CheckResult:
         return _poll_browser_portal(
             account,
             browser,
@@ -688,7 +635,7 @@ class EditorialManagerAdapter(_BaseBrowserAdapter):
         summary="Springer、Elsevier、PLOS、Cell Press 等使用 EM 系统的具体期刊",
         default_url="",
         supports_interactive_login=True,
-        help_text="注意：Editorial Manager 没有统一总入口，必须填写具体期刊的 EM 网址（格式通常为 https://www.editorialmanager.com/期刊代码/default2.aspx），可在期刊官网点击 Submit Paper 获取。",
+        help_text="填写具体期刊的 Editorial Manager 网址（格式通常为 https://www.editorialmanager.com/期刊代码/default2.aspx），保存后将直接弹出网页由你登录。",
         fields=(
             AdapterField(
                 key="portal_url",
@@ -696,12 +643,10 @@ class EditorialManagerAdapter(_BaseBrowserAdapter):
                 placeholder="https://www.editorialmanager.com/期刊代码/default2.aspx",
                 required=True,
             ),
-            AdapterField(key="username", label="用户名（选填）"),
-            AdapterField(key="password", label="密码（选填，本机加密）", secret=True),
         ),
     )
 
-    def check(self, account: PortalAccount, browser: BrowserSessionManager, *, headless: bool = True) -> CheckResult:
+    def check(self, account: PortalAccount, browser: BrowserSessionManager, *, headless: bool = False) -> CheckResult:
         return _poll_browser_portal(
             account,
             browser,
@@ -721,10 +666,10 @@ class GenericWebPortalAdapter(_BaseBrowserAdapter):
         section="other",
         badge_text="WEB",
         badge_color="#245C4F",
-        summary="OJS、eJournalPress、玛格泰克、中国知网/高校中文期刊采编等任意投稿页",
+        summary="OJS、eJournalPress、玛格泰克、中文期刊采编系统等任意投稿网页",
         default_url="",
         supports_interactive_login=True,
-        help_text="粘贴任意投稿网站的登录页或作者稿件列表页网址，点击「打开浏览器登录」进入能看到稿件表格的页面后关闭窗口，系统将自动提取稿件与状态。",
+        help_text="粘贴任意投稿网站网址，保存后直接弹出浏览器网页由你登录并进入稿件列表页，软件将自动识别页面中的稿件与状态。",
         fields=(
             AdapterField(
                 key="portal_url",
@@ -732,12 +677,10 @@ class GenericWebPortalAdapter(_BaseBrowserAdapter):
                 placeholder="https://your-journal.example.org/author/submissions",
                 required=True,
             ),
-            AdapterField(key="username", label="账号（选填）"),
-            AdapterField(key="password", label="密码（选填，本机加密）", secret=True),
         ),
     )
 
-    def check(self, account: PortalAccount, browser: BrowserSessionManager, *, headless: bool = True) -> CheckResult:
+    def check(self, account: PortalAccount, browser: BrowserSessionManager, *, headless: bool = False) -> CheckResult:
         return _poll_browser_portal(
             account,
             browser,

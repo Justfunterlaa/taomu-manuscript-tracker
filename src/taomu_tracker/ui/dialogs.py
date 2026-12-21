@@ -1,11 +1,11 @@
-"""Modal dialogs for publisher setup with presets, manual manuscripts, and status timelines."""
+"""Modal dialogs for zero-password portal setup, manual manuscripts, and status timelines."""
 
 from __future__ import annotations
 
 from typing import Any
 
 from PyQt6.QtCore import Qt, QUrl
-from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtGui import QDesktopServices, QPixmap
 from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -24,13 +24,25 @@ from PyQt6.QtWidgets import (
 )
 
 from ..adapters import get_adapter
-from ..core.browser import InteractiveLoginResult
 from ..core.models import ManuscriptRecord, PortalAccount, StatusEvent
+from ..core.paths import publisher_logo_path
 from ..core.scheduler import PollScheduler
+
+STANDARD_STATUS_PRESETS: tuple[str, ...] = (
+    "Submitted to Journal",
+    "With Editor",
+    "Under Review",
+    "Required Reviews Completed",
+    "Decision in Process",
+    "Minor Revision",
+    "Major Revision",
+    "Accepted",
+    "Rejected",
+)
 
 
 class PortalAccountDialog(QDialog):
-    """Tailored publisher setup dialog with verified journal presets and interactive login capture."""
+    """Streamlined zero-password setup dialog: choose preset/URL and jump straight to webpage login."""
 
     def __init__(
         self,
@@ -46,32 +58,43 @@ class PortalAccountDialog(QDialog):
         self._adapter_id = account.adapter_id if account else (adapter_id or "ieee_portal")
         self._adapter = get_adapter(self._adapter_id)
         self._field_widgets: dict[str, QWidget] = {}
-        self.captured_snapshots: list[tuple[str, str]] = []
+        self.open_login_after_save: bool = False
 
         assert self._adapter is not None
         meta = self._adapter.meta
 
         self.setWindowTitle(f"编辑 {meta.name}" if account else f"连接 {meta.name}")
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(540)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 18)
         root.setSpacing(14)
 
-        # Branded publisher header
         header = QFrame()
         header.setProperty("class", "Card")
         hl = QHBoxLayout(header)
         hl.setContentsMargins(14, 12, 14, 12)
         hl.setSpacing(12)
 
-        badge = QLabel(meta.badge_text)
+        badge = QLabel()
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setFixedSize(40, 40)
-        badge.setStyleSheet(
-            f"background-color: {meta.badge_color}; color: #FFFFFF; "
-            "border-radius: 10px; font-weight: 700; font-size: 14px;"
-        )
+        badge.setFixedSize(44, 44)
+        logo_file = publisher_logo_path(meta.id)
+        if logo_file.exists():
+            badge.setPixmap(
+                QPixmap(str(logo_file)).scaled(
+                    44,
+                    44,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        else:
+            badge.setText(meta.badge_text)
+            badge.setStyleSheet(
+                f"background-color: {meta.badge_color}; color: #FFFFFF; "
+                "border-radius: 10px; font-weight: 700; font-size: 14px;"
+            )
         hl.addWidget(badge)
 
         htext = QVBoxLayout()
@@ -86,7 +109,6 @@ class PortalAccountDialog(QDialog):
         hl.addLayout(htext, 1)
         root.addWidget(header)
 
-        # Clear guidance box
         help_lbl = QLabel(meta.help_text or meta.summary)
         help_lbl.setWordWrap(True)
         help_lbl.setStyleSheet(
@@ -97,7 +119,6 @@ class PortalAccountDialog(QDialog):
         form = QFormLayout()
         form.setSpacing(10)
 
-        # Optional verified journal preset selector
         self._preset_combo: QComboBox | None = None
         if meta.presets and not account:
             self._preset_combo = QComboBox()
@@ -115,10 +136,6 @@ class PortalAccountDialog(QDialog):
             if account:
                 if f.key == "portal_url":
                     initial = account.portal_url
-                elif f.key == "username":
-                    initial = account.username
-                elif f.key == "password":
-                    initial = ""
                 else:
                     initial = str(account.config.get(f.key, ""))
             elif f.key == "portal_url" and meta.default_url:
@@ -132,13 +149,7 @@ class PortalAccountDialog(QDialog):
             else:
                 le = QLineEdit()
                 le.setText(initial)
-                if f.secret:
-                    le.setEchoMode(QLineEdit.EchoMode.Password)
-                    le.setPlaceholderText(
-                        "留空则保持原密码不变" if account else (f.placeholder or "本机 DPAPI 加密保存")
-                    )
-                else:
-                    le.setPlaceholderText(f.placeholder)
+                le.setPlaceholderText(f.placeholder)
                 w = le
 
             self._field_widgets[f.key] = w
@@ -146,32 +157,31 @@ class PortalAccountDialog(QDialog):
 
         root.addLayout(form)
 
-        # Interactive login row
-        if meta.supports_interactive_login:
-            login_box = QFrame()
-            login_box.setProperty("class", "Card")
-            lb_layout = QHBoxLayout(login_box)
-            lb_layout.setContentsMargins(12, 10, 12, 10)
-            lb_layout.setSpacing(10)
-            self._login_btn = QPushButton("打开浏览器登录（推荐）")
-            self._login_btn.setProperty("class", "AccentBtn")
-            self._login_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            self._login_btn.clicked.connect(self._on_interactive_login)
-            self._login_status = QLabel("登录后切到稿件列表页再关闭浏览器，将自动记录会话并导入稿件。")
-            self._login_status.setWordWrap(True)
-            self._login_status.setProperty("class", "MutedText")
-            lb_layout.addWidget(self._login_btn)
-            lb_layout.addWidget(self._login_status, 1)
-            root.addWidget(login_box)
+        # Action footer: single clear primary CTA
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        cancel_btn = QPushButton("取消")
+        cancel_btn.clicked.connect(self.reject)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
-        save_btn.setText("保存并同步")
-        save_btn.setProperty("class", "PrimaryBtn")
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
-        buttons.accepted.connect(self._on_accept)
-        buttons.rejected.connect(self.reject)
-        root.addWidget(buttons)
+        if meta.supports_interactive_login:
+            save_only_btn = QPushButton("仅保存")
+            save_only_btn.clicked.connect(lambda: self._submit(open_login=False))
+            login_btn = QPushButton("保存并打开网页登录")
+            login_btn.setProperty("class", "AccentBtn")
+            login_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            login_btn.clicked.connect(lambda: self._submit(open_login=True))
+            footer.addWidget(cancel_btn)
+            footer.addWidget(save_only_btn)
+            footer.addWidget(login_btn)
+        else:
+            save_btn = QPushButton("保存并同步")
+            save_btn.setProperty("class", "PrimaryBtn")
+            save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            save_btn.clicked.connect(lambda: self._submit(open_login=False))
+            footer.addWidget(cancel_btn)
+            footer.addWidget(save_btn)
+
+        root.addLayout(footer)
 
         if self._preset_combo is not None:
             self._on_preset_changed(0)
@@ -188,70 +198,15 @@ class PortalAccountDialog(QDialog):
         if preset.display_name:
             self._name_edit.setText(preset.display_name)
 
-    def _on_interactive_login(self) -> None:
-        assert self._adapter is not None
-        url_widget = self._field_widgets.get("portal_url")
-        start_url = url_widget.text().strip() if isinstance(url_widget, QLineEdit) else ""
-        if not start_url:
-            start_url = self._adapter.meta.default_url
-        if not start_url:
-            QMessageBox.information(
-                self,
-                "请先填写网址",
-                "该系统需要具体期刊网址才能打开登录页。请先从上方选择期刊预设，或粘贴该期刊的投稿网址。",
-            )
-            return
-
-        self._login_btn.setEnabled(False)
-        self._login_status.setText("浏览器已打开：请完成登录并进入你的稿件列表页，软件会自动实时监测。")
-        tmp_acct = PortalAccount(
-            id="preview_capture",
-            adapter_id=self._adapter_id,
-            display_name=self._name_edit.text().strip() or self._adapter.meta.name,
-            portal_url=start_url,
-        )
-
-        def _on_live_snapshot(page_url: str, page_html: str) -> None:
-            assert self._adapter is not None
-            found = self._adapter.parse_captured_snapshots(tmp_acct, [(page_url, page_html)])
-            if found:
-                self.captured_snapshots = [(page_url, page_html)]
-                if isinstance(url_widget, QLineEdit) and page_url.startswith(("http://", "https://")):
-                    url_widget.setText(page_url)
-                self._login_status.setText(
-                    f"已实时检测到 {len(found)} 篇稿件！关闭浏览器并点击「保存并同步」即可立即导入。"
-                )
-
-        def _done(result: InteractiveLoginResult, err: str) -> None:
-            self._login_btn.setEnabled(True)
-            if err:
-                self._login_status.setText("启动浏览器失败：" + err)
-                return
-            if result.snapshots:
-                self.captured_snapshots = list(result.snapshots)
-            if result.final_url and isinstance(url_widget, QLineEdit) and not url_widget.text().strip():
-                url_widget.setText(result.final_url)
-            if self.captured_snapshots:
-                self._login_status.setText(
-                    f"已捕获登录会话与浏览页面，点击「保存并同步」即可立即导入稿件。"
-                )
-            else:
-                self._login_status.setText("登录会话已保存，点击「保存并同步」即可开始查询。")
-
-        started = self._scheduler.launch_interactive_login(start_url, _done, on_snapshot=_on_live_snapshot)
-        if not started:
-            self._login_btn.setEnabled(True)
-            self._login_status.setText("已有浏览器登录窗口正在运行，请先关闭它。")
-
-    def _on_accept(self) -> None:
+    def _submit(self, *, open_login: bool) -> None:
         assert self._adapter is not None
         for f in self._adapter.meta.fields:
             if not f.required:
                 continue
-            val = self._read_field(f.key)
-            if not val:
+            if not self._read_field(f.key):
                 QMessageBox.warning(self, "信息不完整", f"请填写「{f.label}」。")
                 return
+        self.open_login_after_save = open_login
         self.accept()
 
     def _read_field(self, key: str) -> str:
@@ -266,13 +221,9 @@ class PortalAccountDialog(QDialog):
         assert self._adapter is not None
         name = self._name_edit.text().strip() or self._adapter.meta.name
         portal_url = self._read_field("portal_url")
-        username = self._read_field("username")
-        raw_password = self._read_field("password")
-        password: str | None = raw_password if raw_password else (None if self._editing else "")
-
         config: dict[str, Any] = {}
         for f in self._adapter.meta.fields:
-            if f.key not in ("portal_url", "username", "password"):
+            if f.key != "portal_url":
                 config[f.key] = self._read_field(f.key)
 
         return {
@@ -280,8 +231,8 @@ class PortalAccountDialog(QDialog):
             "adapter_id": self._adapter_id,
             "display_name": name,
             "portal_url": portal_url,
-            "username": username,
-            "password": password,
+            "username": "",
+            "password": "",
             "config": config,
         }
 
@@ -304,8 +255,11 @@ class ManualManuscriptDialog(QDialog):
         self.id_edit.setPlaceholderText("例如：TPAMI-2026-12-0042（选填）")
         self.title_edit = QLineEdit()
         self.title_edit.setPlaceholderText("论文标题")
-        self.status_edit = QLineEdit("Under Review")
-        self.status_edit.setPlaceholderText("例如：Submitted / With Editor / Under Review / Major Revision")
+        self.status_combo = QComboBox()
+        self.status_combo.setEditable(True)
+        for st in STANDARD_STATUS_PRESETS:
+            self.status_combo.addItem(st)
+        self.status_combo.setCurrentText("Under Review")
         self.date_edit = QLineEdit()
         self.date_edit.setPlaceholderText("YYYY-MM-DD（选填）")
         self.url_edit = QLineEdit()
@@ -314,7 +268,7 @@ class ManualManuscriptDialog(QDialog):
         form.addRow("期刊 / 会议：", self.journal_edit)
         form.addRow("稿件编号：", self.id_edit)
         form.addRow("论文标题：", self.title_edit)
-        form.addRow("当前状态：", self.status_edit)
+        form.addRow("当前状态：", self.status_combo)
         form.addRow("投稿日期：", self.date_edit)
         form.addRow("详情链接：", self.url_edit)
         layout.addLayout(form)
@@ -364,7 +318,7 @@ class ManuscriptDetailDialog(QDialog):
         meta_form.setSpacing(6)
         meta_form.addRow("期刊 / 会议：", QLabel(record.journal))
         meta_form.addRow("稿件编号：", QLabel(record.manuscript_id or "—"))
-        stage_lbl = QLabel(f"{record.stage.label_zh}  ({record.raw_status})")
+        stage_lbl = QLabel(f"{record.stage.label_bilingual}  |  原文：{record.raw_status}")
         stage_lbl.setStyleSheet(f"color: {record.stage.color_hex}; font-weight: 600;")
         stage_lbl.setWordWrap(True)
         meta_form.addRow("当前状态：", stage_lbl)
@@ -374,12 +328,16 @@ class ManuscriptDetailDialog(QDialog):
 
         if record.adapter_id == "manual" and on_manual_update is not None:
             upd_row = QHBoxLayout()
-            self._new_status_edit = QLineEdit(record.raw_status)
+            self._new_status_combo = QComboBox()
+            self._new_status_combo.setEditable(True)
+            for st in STANDARD_STATUS_PRESETS:
+                self._new_status_combo.addItem(st)
+            self._new_status_combo.setCurrentText(record.raw_status)
             upd_btn = QPushButton("更新状态")
             upd_btn.setProperty("class", "PrimaryBtn")
             upd_btn.clicked.connect(self._trigger_update)
             upd_row.addWidget(QLabel("手动更新状态："))
-            upd_row.addWidget(self._new_status_edit, 1)
+            upd_row.addWidget(self._new_status_combo, 1)
             upd_row.addWidget(upd_btn)
             root.addLayout(upd_row)
 
@@ -398,7 +356,7 @@ class ManuscriptDetailDialog(QDialog):
             rl = QVBoxLayout(row)
             rl.setContentsMargins(12, 8, 12, 8)
             ts = ev.detected_at[:16].replace("T", " ")
-            head = QLabel(f"{ts}   [{ev.new_stage.label_zh}]")
+            head = QLabel(f"{ts}   [{ev.new_stage.label_bilingual}]")
             head.setStyleSheet(f"color: {ev.new_stage.color_hex}; font-weight: 600; font-size: 12px;")
             body_text = f"{ev.old_status}  →  {ev.new_status}" if ev.old_status else ev.new_status
             body = QLabel(body_text)
@@ -422,7 +380,7 @@ class ManuscriptDetailDialog(QDialog):
         root.addLayout(footer)
 
     def _trigger_update(self) -> None:
-        val = self._new_status_edit.text().strip()
+        val = self._new_status_combo.currentText().strip()
         if val and self._on_manual_update:
             self._on_manual_update(self._record.uid, val)
             self.accept()

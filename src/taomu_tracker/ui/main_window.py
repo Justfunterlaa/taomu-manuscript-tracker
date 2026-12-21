@@ -1,10 +1,10 @@
-"""Main desktop window with manuscript dashboard, publisher card catalog, settings, and system tray."""
+"""Main desktop window with bilingual manuscript dashboard, publisher logo catalog, SMTP alerts, and system tray."""
 
 from __future__ import annotations
 
 import pathlib
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import QThread, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QCloseEvent, QColor, QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -26,6 +26,7 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QStackedWidget,
     QSystemTrayIcon,
     QTableWidget,
@@ -39,11 +40,34 @@ from ..adapters import get_adapter, list_adapter_metas
 from ..adapters.base import AdapterMeta
 from ..core.browser import InteractiveLoginResult
 from ..core.models import CheckResult, ManuscriptRecord, PortalAccount, Stage, StatusChange
-from ..core.paths import asset_path, data_dir
+from ..core.notifier import (
+    SMTP_PRESET_MAP,
+    SMTP_PRESETS,
+    EmailConfig,
+    send_test_email,
+)
+from ..core.paths import asset_path, data_dir, publisher_logo_path
 from ..core.scheduler import PollScheduler
 from ..core.storage import TrackerStore
 from .dialogs import ManualManuscriptDialog, ManuscriptDetailDialog, PortalAccountDialog
 from .theme import get_stylesheet
+
+
+class _TestEmailWorker(QThread):
+    """Sends a test SMTP email off the GUI thread."""
+
+    finished_test = pyqtSignal(bool, str)
+
+    def __init__(self, config: EmailConfig) -> None:
+        super().__init__()
+        self._config = config
+
+    def run(self) -> None:
+        try:
+            send_test_email(self._config)
+            self.finished_test.emit(True, f"测试邮件已成功发送至 {self._config.recipient}，请查收邮箱（如未看到请检查垃圾箱）。")
+        except Exception as exc:
+            self.finished_test.emit(False, f"测试邮件发送失败：{exc}")
 
 
 class MainWindow(QMainWindow):
@@ -57,10 +81,11 @@ class MainWindow(QMainWindow):
         self._force_quit = False
         self._tray_notified_once = False
         self._displayed_records: list[ManuscriptRecord] = []
+        self._email_worker: _TestEmailWorker | None = None
 
         self.setWindowTitle(f"{APP_NAME_ZH} - {APP_NAME_EN} v{APP_VERSION}")
-        self.resize(1180, 780)
-        self.setMinimumSize(960, 640)
+        self.resize(1200, 790)
+        self.setMinimumSize(980, 640)
 
         self._app_icon = self._load_icon()
         self.setWindowIcon(self._app_icon)
@@ -82,6 +107,28 @@ class MainWindow(QMainWindow):
             return QIcon(str(png))
         return QIcon()
 
+    def _make_publisher_logo(self, adapter_id: str, fallback_text: str, fallback_color: str, size: int = 42) -> QLabel:
+        lbl = QLabel()
+        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl.setFixedSize(size, size)
+        logo = publisher_logo_path(adapter_id)
+        if logo.exists():
+            lbl.setPixmap(
+                QPixmap(str(logo)).scaled(
+                    size,
+                    size,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        else:
+            lbl.setText(fallback_text)
+            lbl.setStyleSheet(
+                f"background-color: {fallback_color}; color: #FFFFFF; "
+                "border-radius: 9px; font-weight: 700; font-size: 13px;"
+            )
+        return lbl
+
     # ───────────────────────── UI Construction ─────────────────────────
 
     def _build_ui(self) -> None:
@@ -93,7 +140,6 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # Left navigation rail
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
         sidebar.setFixedWidth(224)
@@ -128,7 +174,7 @@ class MainWindow(QMainWindow):
         sb_layout.addSpacing(16)
 
         self._nav_buttons: list[QPushButton] = []
-        for idx, label in enumerate(("投稿看板", "平台与账号", "运行日志", "设置与备份")):
+        for idx, label in enumerate(("投稿看板", "平台与账号", "运行日志", "设置与提醒")):
             btn = QPushButton(label)
             btn.setProperty("class", "NavButton")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -151,7 +197,6 @@ class MainWindow(QMainWindow):
 
         outer.addWidget(sidebar)
 
-        # Main stacked workspace
         self._stack = QStackedWidget()
         self._stack.addWidget(self._build_dashboard_page())
         self._stack.addWidget(self._build_accounts_page())
@@ -160,19 +205,24 @@ class MainWindow(QMainWindow):
         outer.addWidget(self._stack, 1)
 
         self._switch_page(0)
-        self.statusBar().showMessage("就绪：所有账号均使用本机 DPAPI 加密存储")
+        self.statusBar().showMessage("就绪：零密码设计，所有登录均在真实网页内完成")
 
     def _build_dashboard_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(24, 20, 24, 16)
-        layout.setSpacing(14)
+        layout.setSpacing(12)
 
         head = QHBoxLayout()
         title = QLabel("投稿看板")
         title.setProperty("class", "SectionHeading")
         head.addWidget(title)
         head.addStretch(1)
+        self._search_edit = QLineEdit()
+        self._search_edit.setPlaceholderText("搜索期刊、稿件号、标题或状态...")
+        self._search_edit.setFixedWidth(250)
+        self._search_edit.textChanged.connect(self._render_manuscript_table)
+        head.addWidget(self._search_edit)
         self._mark_seen_btn = QPushButton("全部标为已读")
         self._mark_seen_btn.clicked.connect(self._on_mark_all_seen)
         head.addWidget(self._mark_seen_btn)
@@ -181,40 +231,51 @@ class MainWindow(QMainWindow):
         head.addWidget(export_btn)
         layout.addLayout(head)
 
+        # 6 bilingual academic stage stat cards
         stats_row = QHBoxLayout()
-        stats_row.setSpacing(12)
+        stats_row.setSpacing(10)
         self._stat_labels: dict[str, QLabel] = {}
-        for key, label_text, accent in (
-            ("active", "在投进行中", "#1E293B"),
-            ("under_review", "外审中", "#245C4F"),
-            ("revision", "需修改 / 返修", "#D96645"),
-            ("accepted", "已接收", "#1F7A4C"),
-            ("unseen", "新状态变动", "#B43737"),
+        for key, zh_text, en_text, accent in (
+            ("active", "在投进行中", "Active", "#1E293B"),
+            ("editorial", "编辑处理", "With Editor", "#3B6EA5"),
+            ("under_review", "外审中", "Under Review", "#245C4F"),
+            ("decision", "待决定", "Decision", "#9A6324"),
+            ("revision", "需修改", "Revision", "#D96645"),
+            ("accepted", "已接收", "Accepted", "#1F7A4C"),
         ):
             card = QFrame()
             card.setProperty("class", "StatCard")
             cl = QVBoxLayout(card)
-            cl.setContentsMargins(14, 10, 14, 10)
-            cl.setSpacing(2)
+            cl.setContentsMargins(12, 10, 12, 10)
+            cl.setSpacing(1)
             num = QLabel("0")
             num.setProperty("class", "StatNumber")
             num.setStyleSheet(f"color: {accent};")
-            cap = QLabel(label_text)
-            cap.setProperty("class", "StatLabel")
+            cap_zh = QLabel(zh_text)
+            cap_zh.setStyleSheet("font-size: 12px; font-weight: 600;")
+            cap_en = QLabel(en_text)
+            cap_en.setProperty("class", "StatLabel")
+            cap_en.setStyleSheet("font-size: 11px;")
             cl.addWidget(num)
-            cl.addWidget(cap)
+            cl.addWidget(cap_zh)
+            cl.addWidget(cap_en)
             stats_row.addWidget(card)
             self._stat_labels[key] = num
         layout.addLayout(stats_row)
 
+        # Complete bilingual stage filter chips
         filter_row = QHBoxLayout()
-        filter_row.setSpacing(8)
+        filter_row.setSpacing(6)
         self._filter_buttons: dict[str, QPushButton] = {}
         for mode, text in (
             ("active", "进行中"),
-            ("under_review", "外审中"),
-            ("revision", "需修改"),
-            ("accepted", "已接收"),
+            ("submitted", "Submitted"),
+            ("editorial", "With Editor"),
+            ("under_review", "Under Review"),
+            ("decision", "Decision"),
+            ("revision", "Revision"),
+            ("accepted", "Accepted"),
+            ("rejected", "Rejected"),
             ("all", "全部稿件"),
         ):
             chip = QPushButton(text)
@@ -223,29 +284,26 @@ class MainWindow(QMainWindow):
             chip.clicked.connect(lambda _=False, m=mode: self._set_filter(m))
             filter_row.addWidget(chip)
             self._filter_buttons[mode] = chip
-
         filter_row.addStretch(1)
-        self._search_edit = QLineEdit()
-        self._search_edit.setPlaceholderText("搜索期刊、稿件号、标题或状态...")
-        self._search_edit.setFixedWidth(260)
-        self._search_edit.textChanged.connect(self._render_manuscript_table)
-        filter_row.addWidget(self._search_edit)
         layout.addLayout(filter_row)
 
         self._ms_table = QTableWidget(0, 6)
-        self._ms_table.setHorizontalHeaderLabels(["期刊 / 会议", "稿件号", "论文标题", "阶段", "原始状态", "更新日期"])
+        self._ms_table.setHorizontalHeaderLabels(
+            ["期刊 / 会议", "稿件号", "论文标题", "投稿阶段", "原始状态", "更新日期"]
+        )
         self._ms_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._ms_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._ms_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._ms_table.verticalHeader().setVisible(False)
         self._ms_table.setShowGrid(True)
         hdr = self._ms_table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        hdr.resizeSection(0, 175)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
-        hdr.resizeSection(4, 210)
+        hdr.resizeSection(4, 175)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         self._ms_table.doubleClicked.connect(self._on_open_selected_manuscript)
         layout.addWidget(self._ms_table, 1)
@@ -268,7 +326,7 @@ class MainWindow(QMainWindow):
         return page
 
     def _build_accounts_page(self) -> QWidget:
-        """Clean two-section publisher hub: Connected Platform Cards + Grouped Publisher Catalog."""
+        """Clean two-section publisher hub: Connected Platform Cards + Branded Publisher Logo Grid."""
         outer = QWidget()
         outer_layout = QVBoxLayout(outer)
         outer_layout.setContentsMargins(0, 0, 0, 0)
@@ -286,12 +344,11 @@ class MainWindow(QMainWindow):
         title.setProperty("class", "SectionHeading")
         layout.addWidget(title)
 
-        sub_tip = QLabel("账号与登录会话仅使用本机 DPAPI 加密保存，点击下方出版社卡片即可按向导快速连接。")
+        sub_tip = QLabel("零密码安全设计：不在软件内收集邮箱或密码，直接弹出官网网页由你登录，进入稿件页后实时同步。")
         sub_tip.setWordWrap(True)
         sub_tip.setProperty("class", "MutedText")
         layout.addWidget(sub_tip)
 
-        # Section 1: Connected platforms container
         conn_head = QLabel("已连接的平台")
         conn_head.setProperty("class", "GroupHeading")
         layout.addWidget(conn_head)
@@ -300,7 +357,6 @@ class MainWindow(QMainWindow):
         self._connected_container.setSpacing(10)
         layout.addLayout(self._connected_container)
 
-        # Section 2: Grouped Publisher Cards Catalog
         section_titles = (
             ("major", "主流出版社与期刊系统"),
             ("conference", "顶会与预印本"),
@@ -338,15 +394,8 @@ class MainWindow(QMainWindow):
         cl.setSpacing(8)
 
         top = QHBoxLayout()
-        top.setSpacing(10)
-        badge = QLabel(meta.badge_text)
-        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setFixedSize(34, 34)
-        badge.setStyleSheet(
-            f"background-color: {meta.badge_color}; color: #FFFFFF; "
-            "border-radius: 8px; font-weight: 700; font-size: 12px;"
-        )
-        top.addWidget(badge)
+        top.setSpacing(12)
+        top.addWidget(self._make_publisher_logo(meta.id, meta.badge_text, meta.badge_color, size=44))
 
         title_col = QVBoxLayout()
         title_col.setSpacing(1)
@@ -359,7 +408,9 @@ class MainWindow(QMainWindow):
         title_col.addWidget(pub_lbl)
         top.addLayout(title_col, 1)
 
-        add_btn = QPushButton("连接")
+        add_btn = QPushButton("网页登录" if meta.quick_connect else "连接")
+        if meta.quick_connect:
+            add_btn.setProperty("class", "PrimaryBtn")
         add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         add_btn.setFixedHeight(30)
         add_btn.clicked.connect(lambda _=False, aid=meta.id: self._on_add_account_for_adapter(aid))
@@ -386,14 +437,7 @@ class MainWindow(QMainWindow):
         row.setContentsMargins(14, 12, 14, 12)
         row.setSpacing(12)
 
-        badge = QLabel(badge_text)
-        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setFixedSize(38, 38)
-        badge.setStyleSheet(
-            f"background-color: {badge_color}; color: #FFFFFF; "
-            "border-radius: 9px; font-weight: 700; font-size: 13px;"
-        )
-        row.addWidget(badge)
+        row.addWidget(self._make_publisher_logo(acct.adapter_id, badge_text, badge_color, size=42))
 
         info = QVBoxLayout()
         info.setSpacing(3)
@@ -443,7 +487,7 @@ class MainWindow(QMainWindow):
         acts.addWidget(btn_check)
 
         if adapter is None or adapter.meta.supports_interactive_login:
-            btn_login = QPushButton("浏览器登录")
+            btn_login = QPushButton("打开网页登录")
             if acct.last_status == "needs_login":
                 btn_login.setProperty("class", "AccentBtn")
             btn_login.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -485,20 +529,33 @@ class MainWindow(QMainWindow):
         return page
 
     def _build_settings_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(24, 20, 24, 16)
-        layout.setSpacing(16)
+        outer = QWidget()
+        outer_layout = QVBoxLayout(outer)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
 
-        title = QLabel("设置与加密备份")
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        host = QWidget()
+        host.setObjectName("ScrollHost")
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(24, 20, 24, 24)
+        layout.setSpacing(14)
+
+        title = QLabel("设置与邮箱提醒")
         title.setProperty("class", "SectionHeading")
         layout.addWidget(title)
 
+        # Card 1: General polling & display settings
         card = QFrame()
         card.setProperty("class", "Card")
         form = QFormLayout(card)
         form.setContentsMargins(18, 16, 18, 16)
-        form.setSpacing(12)
+        form.setSpacing(10)
+
+        sec1 = QLabel("常规与查询设置")
+        sec1.setStyleSheet("font-size: 14px; font-weight: 700;")
+        form.addRow(sec1)
 
         self._interval_combo = QComboBox()
         for mins, label in ((60, "每 1 小时"), (180, "每 3 小时（推荐）"), (360, "每 6 小时"), (720, "每 12 小时")):
@@ -527,12 +584,85 @@ class MainWindow(QMainWindow):
         form.addRow("后台常驻：", self._tray_cb)
         form.addRow("查询模式：", self._headless_cb)
 
-        save_btn = QPushButton("保存设置")
+        save_row = QHBoxLayout()
+        save_btn = QPushButton("保存常规设置")
         save_btn.setProperty("class", "PrimaryBtn")
         save_btn.clicked.connect(self._on_save_settings)
-        form.addRow("", save_btn)
+        save_row.addWidget(save_btn)
+        save_row.addStretch(1)
+        form.addRow("", save_row)
         layout.addWidget(card)
 
+        # Card 2: Email status-change notification (SMTP)
+        ecard = QFrame()
+        ecard.setProperty("class", "Card")
+        eform = QFormLayout(ecard)
+        eform.setContentsMargins(18, 16, 18, 16)
+        eform.setSpacing(10)
+
+        sec2 = QLabel("状态变更邮箱提醒（SMTP）")
+        sec2.setStyleSheet("font-size: 14px; font-weight: 700;")
+        eform.addRow(sec2)
+
+        self._email_enable_cb = QCheckBox("检测到稿件状态变化（如进入 Under Review / Revision / Accepted）时自动发邮件提醒")
+        eform.addRow(self._email_enable_cb)
+
+        self._email_preset_combo = QComboBox()
+        for preset in SMTP_PRESETS:
+            self._email_preset_combo.addItem(preset.label, preset.id)
+        self._email_preset_combo.currentIndexChanged.connect(self._on_email_preset_changed)
+        eform.addRow("常用邮箱预设：", self._email_preset_combo)
+
+        self._email_hint_lbl = QLabel()
+        self._email_hint_lbl.setWordWrap(True)
+        self._email_hint_lbl.setProperty("class", "MutedText")
+        self._email_hint_lbl.setStyleSheet("font-size: 12px;")
+        eform.addRow("", self._email_hint_lbl)
+
+        host_row = QHBoxLayout()
+        host_row.setSpacing(8)
+        self._smtp_host_edit = QLineEdit()
+        self._smtp_host_edit.setPlaceholderText("例如 smtp.qq.com")
+        self._smtp_port_spin = QSpinBox()
+        self._smtp_port_spin.setRange(1, 65535)
+        self._smtp_port_spin.setValue(465)
+        self._smtp_port_spin.setFixedWidth(90)
+        self._smtp_ssl_cb = QCheckBox("SSL 加密")
+        self._smtp_ssl_cb.setChecked(True)
+        host_row.addWidget(self._smtp_host_edit, 1)
+        host_row.addWidget(QLabel("端口："))
+        host_row.addWidget(self._smtp_port_spin)
+        host_row.addWidget(self._smtp_ssl_cb)
+        eform.addRow("SMTP 服务器：", host_row)
+
+        self._email_sender_edit = QLineEdit()
+        self._email_sender_edit.setPlaceholderText("发件邮箱，例如 123456@qq.com")
+        eform.addRow("发件邮箱：", self._email_sender_edit)
+
+        self._email_pwd_edit = QLineEdit()
+        self._email_pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._email_pwd_edit.setPlaceholderText("SMTP 授权码 / 应用专用密码（本机 DPAPI 加密保存，留空则保持不变）")
+        eform.addRow("邮箱授权码：", self._email_pwd_edit)
+
+        self._email_recipient_edit = QLineEdit()
+        self._email_recipient_edit.setPlaceholderText("接收提醒的邮箱（留空则默认发给发件邮箱自己）")
+        eform.addRow("收件邮箱：", self._email_recipient_edit)
+
+        email_btns = QHBoxLayout()
+        email_btns.setSpacing(10)
+        save_email_btn = QPushButton("保存邮箱提醒设置")
+        save_email_btn.setProperty("class", "PrimaryBtn")
+        save_email_btn.clicked.connect(self._on_save_email_settings)
+        self._test_email_btn = QPushButton("发送测试邮件")
+        self._test_email_btn.setProperty("class", "AccentBtn")
+        self._test_email_btn.clicked.connect(self._on_test_email)
+        email_btns.addWidget(save_email_btn)
+        email_btns.addWidget(self._test_email_btn)
+        email_btns.addStretch(1)
+        eform.addRow("", email_btns)
+        layout.addWidget(ecard)
+
+        # Card 3: Data directory & encrypted backup
         bcard = QFrame()
         bcard.setProperty("class", "Card")
         bl = QVBoxLayout(bcard)
@@ -540,7 +670,7 @@ class MainWindow(QMainWindow):
         bl.setSpacing(10)
 
         btitle = QLabel("数据目录与加密迁移")
-        btitle.setStyleSheet("font-weight: 700;")
+        btitle.setStyleSheet("font-size: 14px; font-weight: 700;")
         bl.addWidget(btitle)
         loc = QLabel(f"当前本地数据目录：{data_dir()}")
         loc.setProperty("class", "MutedText")
@@ -563,8 +693,11 @@ class MainWindow(QMainWindow):
         layout.addWidget(bcard)
 
         layout.addStretch(1)
+        scroll.setWidget(host)
+        outer_layout.addWidget(scroll)
+
         self._load_settings_controls()
-        return page
+        return outer
 
     # ───────────────────────── Tray & Signals ─────────────────────────
 
@@ -597,7 +730,7 @@ class MainWindow(QMainWindow):
 
     def _startup_hint(self) -> None:
         if not self._store.list_accounts():
-            self.statusBar().showMessage("欢迎使用桃牧投稿追踪：请到「平台与账号」点击任意出版社卡片开始追踪。")
+            self.statusBar().showMessage("欢迎使用桃牧投稿追踪：请到「平台与账号」点击出版社卡片直接网页登录。")
 
     def _apply_theme(self) -> None:
         theme = str(self._store.get_settings().get("theme", "light"))
@@ -635,24 +768,30 @@ class MainWindow(QMainWindow):
     def _render_manuscript_table(self) -> None:
         all_items = self._store.list_manuscripts(include_archived=False)
         self._stat_labels["active"].setText(str(sum(1 for m in all_items if m.stage.is_active)))
+        self._stat_labels["editorial"].setText(str(sum(1 for m in all_items if m.stage == Stage.EDITORIAL)))
         self._stat_labels["under_review"].setText(str(sum(1 for m in all_items if m.stage == Stage.UNDER_REVIEW)))
+        self._stat_labels["decision"].setText(str(sum(1 for m in all_items if m.stage == Stage.DECISION)))
         self._stat_labels["revision"].setText(str(sum(1 for m in all_items if m.stage == Stage.REVISION)))
         self._stat_labels["accepted"].setText(str(sum(1 for m in all_items if m.stage == Stage.ACCEPTED)))
-        self._stat_labels["unseen"].setText(str(sum(1 for m in all_items if m.unseen)))
 
+        stage_filter_map = {
+            "submitted": Stage.SUBMITTED,
+            "editorial": Stage.EDITORIAL,
+            "under_review": Stage.UNDER_REVIEW,
+            "decision": Stage.DECISION,
+            "revision": Stage.REVISION,
+            "accepted": Stage.ACCEPTED,
+            "rejected": Stage.REJECTED,
+        }
         query = self._search_edit.text().strip().lower()
         filtered: list[ManuscriptRecord] = []
         for m in all_items:
             if self._filter_mode == "active" and not m.stage.is_active:
                 continue
-            if self._filter_mode == "under_review" and m.stage != Stage.UNDER_REVIEW:
-                continue
-            if self._filter_mode == "revision" and m.stage != Stage.REVISION:
-                continue
-            if self._filter_mode == "accepted" and m.stage != Stage.ACCEPTED:
+            elif self._filter_mode in stage_filter_map and m.stage != stage_filter_map[self._filter_mode]:
                 continue
             if query:
-                hay = f"{m.journal} {m.manuscript_id} {m.title} {m.raw_status} {m.stage.label_zh}".lower()
+                hay = f"{m.journal} {m.manuscript_id} {m.title} {m.raw_status} {m.stage.label_bilingual}".lower()
                 if query not in hay:
                     continue
             filtered.append(m)
@@ -666,7 +805,7 @@ class MainWindow(QMainWindow):
                 j_item.setForeground(QColor("#E06A4B"))
             id_item = QTableWidgetItem(m.manuscript_id or "—")
             title_item = QTableWidgetItem(m.title)
-            stage_item = QTableWidgetItem(m.stage.label_zh)
+            stage_item = QTableWidgetItem(m.stage.label_bilingual)
             stage_item.setForeground(QColor(m.stage.color_hex))
             status_item = QTableWidgetItem(m.raw_status)
             date_item = QTableWidgetItem(m.updated_date or m.submitted_date or m.status_changed_at[:10])
@@ -674,7 +813,7 @@ class MainWindow(QMainWindow):
             for col, item in enumerate((j_item, id_item, title_item, stage_item, status_item, date_item)):
                 item.setToolTip(m.raw_status if col in (3, 4) else m.title)
                 self._ms_table.setItem(row, col, item)
-            self._ms_table.setRowHeight(row, 38)
+            self._ms_table.setRowHeight(row, 40)
 
     def _render_connected_accounts(self) -> None:
         while self._connected_container.count():
@@ -721,6 +860,37 @@ class MainWindow(QMainWindow):
         self._tray_cb.setChecked(bool(cfg.get("minimize_to_tray", True)))
         self._headless_cb.setChecked(bool(cfg.get("headless_poll", False)))
 
+        # Email controls
+        self._email_enable_cb.setChecked(bool(cfg.get("email_notify_enabled", False)))
+        pidx = self._email_preset_combo.findData(str(cfg.get("email_preset", "qq")))
+        self._email_preset_combo.blockSignals(True)
+        if pidx >= 0:
+            self._email_preset_combo.setCurrentIndex(pidx)
+        self._email_preset_combo.blockSignals(False)
+        preset = SMTP_PRESET_MAP.get(str(cfg.get("email_preset", "qq")))
+        self._email_hint_lbl.setText(preset.hint if preset else "")
+        self._smtp_host_edit.setText(str(cfg.get("email_smtp_host", "smtp.qq.com")))
+        self._smtp_port_spin.setValue(int(cfg.get("email_smtp_port", 465)))
+        self._smtp_ssl_cb.setChecked(bool(cfg.get("email_use_ssl", True)))
+        self._email_sender_edit.setText(str(cfg.get("email_sender", "")))
+        self._email_recipient_edit.setText(str(cfg.get("email_recipient", "")))
+        has_pwd = bool(cfg.get("email_password_enc", ""))
+        self._email_pwd_edit.setText("")
+        self._email_pwd_edit.setPlaceholderText(
+            "已本机加密保存（留空则保持原授权码不变）" if has_pwd else "SMTP 授权码 / 应用专用密码（本机 DPAPI 加密保存）"
+        )
+
+    def _on_email_preset_changed(self, _index: int) -> None:
+        pid = str(self._email_preset_combo.currentData())
+        preset = SMTP_PRESET_MAP.get(pid)
+        if preset is None:
+            return
+        self._email_hint_lbl.setText(preset.hint)
+        if preset.host:
+            self._smtp_host_edit.setText(preset.host)
+        self._smtp_port_spin.setValue(preset.port)
+        self._smtp_ssl_cb.setChecked(preset.use_ssl)
+
     # ───────────────────────── User Actions ─────────────────────────
 
     def _on_check_all(self) -> None:
@@ -734,7 +904,7 @@ class MainWindow(QMainWindow):
                 journal=dlg.journal_edit.text(),
                 manuscript_id=dlg.id_edit.text(),
                 title=dlg.title_edit.text(),
-                raw_status=dlg.status_edit.text(),
+                raw_status=dlg.status_combo.currentText(),
                 submitted_date=dlg.date_edit.text(),
                 detail_url=dlg.url_edit.text(),
             )
@@ -781,15 +951,25 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"已导出至 {path}")
 
     def _on_add_account_for_adapter(self, adapter_id: str) -> None:
+        adapter = get_adapter(adapter_id)
+        if adapter is not None and adapter.meta.quick_connect:
+            existing = next((a for a in self._store.list_accounts() if a.adapter_id == adapter_id), None)
+            if existing is None:
+                existing = self._store.upsert_account(
+                    adapter_id=adapter_id,
+                    display_name=adapter.meta.name,
+                    portal_url=adapter.meta.default_url,
+                )
+                self.refresh_all_views()
+            self._login_account(existing)
+            return
+
         dlg = PortalAccountDialog(self._scheduler, adapter_id=adapter_id, parent=self)
         if dlg.exec() == dlg.DialogCode.Accepted:
             acct = self._store.upsert_account(**dlg.result_payload())
-            imported = 0
-            if dlg.captured_snapshots:
-                imported = self._scheduler.ingest_interactive_snapshots(acct.id, dlg.captured_snapshots)
             self.refresh_all_views()
-            if imported > 0:
-                self.statusBar().showMessage(f"已从登录页面直接导入 {imported} 篇稿件。")
+            if dlg.open_login_after_save:
+                self._login_account(acct)
             else:
                 self._scheduler.check_account(acct.id)
 
@@ -797,15 +977,15 @@ class MainWindow(QMainWindow):
         dlg = PortalAccountDialog(self._scheduler, account=acct, parent=self)
         if dlg.exec() == dlg.DialogCode.Accepted:
             updated = self._store.upsert_account(**dlg.result_payload())
-            if dlg.captured_snapshots:
-                self._scheduler.ingest_interactive_snapshots(updated.id, dlg.captured_snapshots)
             self.refresh_all_views()
+            if dlg.open_login_after_save:
+                self._login_account(updated)
 
     def _login_account(self, acct: PortalAccount) -> None:
         adapter = get_adapter(acct.adapter_id)
         url = acct.portal_url or (adapter.meta.default_url if adapter else "")
         self.statusBar().showMessage(
-            f"已打开「{acct.display_name}」登录浏览器：登录并进入稿件列表页后将自动实时同步，无需卡顿等待。"
+            f"已打开「{acct.display_name}」官方网页：登录并进入稿件列表页后将自动实时同步。"
         )
         synced = {"count": 0}
 
@@ -838,7 +1018,7 @@ class MainWindow(QMainWindow):
         ans = QMessageBox.question(
             self,
             "确认移除平台",
-            f"移除「{acct.display_name}」将同时删除该平台已保存的账号凭据与稿件记录，确定继续吗？",
+            f"移除「{acct.display_name}」将同时删除该平台的稿件记录，确定继续吗？",
         )
         if ans == QMessageBox.StandardButton.Yes:
             self._store.delete_account(acct.id)
@@ -857,7 +1037,63 @@ class MainWindow(QMainWindow):
         )
         self._scheduler.apply_settings()
         self._apply_theme()
-        self.statusBar().showMessage("设置已保存。")
+        self.statusBar().showMessage("常规设置已保存。")
+
+    def _collect_email_form(self) -> EmailConfig:
+        sender = self._email_sender_edit.text().strip()
+        recipient = self._email_recipient_edit.text().strip() or sender
+        pwd_input = self._email_pwd_edit.text().strip()
+        password = pwd_input if pwd_input else self._store.get_email_password()
+        return EmailConfig(
+            enabled=self._email_enable_cb.isChecked(),
+            smtp_host=self._smtp_host_edit.text().strip(),
+            smtp_port=self._smtp_port_spin.value(),
+            use_ssl=self._smtp_ssl_cb.isChecked(),
+            sender=sender,
+            password=password,
+            recipient=recipient,
+        )
+
+    def _on_save_email_settings(self) -> None:
+        cfg = self._collect_email_form()
+        self._store.save_settings(
+            {
+                "email_notify_enabled": cfg.enabled,
+                "email_preset": str(self._email_preset_combo.currentData()),
+                "email_smtp_host": cfg.smtp_host,
+                "email_smtp_port": cfg.smtp_port,
+                "email_use_ssl": cfg.use_ssl,
+                "email_sender": cfg.sender,
+                "email_recipient": cfg.recipient,
+            }
+        )
+        if self._email_pwd_edit.text().strip():
+            self._store.set_email_password(self._email_pwd_edit.text().strip())
+        self._load_settings_controls()
+        self.statusBar().showMessage("邮箱提醒设置已加密保存。")
+
+    def _on_test_email(self) -> None:
+        if self._email_worker is not None and self._email_worker.isRunning():
+            return
+        cfg = self._collect_email_form()
+        if not cfg.is_ready():
+            QMessageBox.warning(self, "配置不完整", "请填写 SMTP 服务器、发件邮箱与邮箱授权码后再测试发送。")
+            return
+        self._test_email_btn.setEnabled(False)
+        self._test_email_btn.setText("正在发送...")
+        self._email_worker = _TestEmailWorker(cfg)
+
+        def _done(ok: bool, msg: str) -> None:
+            self._test_email_btn.setEnabled(True)
+            self._test_email_btn.setText("发送测试邮件")
+            if ok:
+                self._on_save_email_settings()
+                QMessageBox.information(self, "测试成功", msg)
+            else:
+                QMessageBox.warning(self, "发送失败", msg)
+
+        self._email_worker.finished_test.connect(_done)
+        self._email_worker.start()
 
     def _on_export_backup(self) -> None:
         pwd, ok = QInputDialog.getText(
@@ -895,7 +1131,7 @@ class MainWindow(QMainWindow):
         ans = QMessageBox.warning(
             self,
             "危险操作确认",
-            "确定要清空全部本地平台账号、稿件记录与运行日志吗？此操作不可撤销。",
+            "确定要清空全部本地平台配置、稿件记录与运行日志吗？此操作不可撤销。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if ans == QMessageBox.StandardButton.Yes:

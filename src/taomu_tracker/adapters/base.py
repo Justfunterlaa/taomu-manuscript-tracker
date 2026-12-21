@@ -45,6 +45,7 @@ class AdapterMeta:
     summary: str
     default_url: str = ""
     supports_interactive_login: bool = True
+    quick_connect: bool = False
     help_text: str = ""
     fields: tuple[AdapterField, ...] = field(default_factory=tuple)
     presets: tuple[JournalPreset, ...] = field(default_factory=tuple)
