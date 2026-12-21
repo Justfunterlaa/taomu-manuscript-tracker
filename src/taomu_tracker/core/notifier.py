@@ -1,4 +1,4 @@
-"""SMTP email notification engine for manuscript status transitions (SSL & STARTTLS)."""
+"""Email notification engine supporting Resend HTTPS API and SMTP (SSL / STARTTLS)."""
 
 from __future__ import annotations
 
@@ -6,16 +6,22 @@ from dataclasses import dataclass
 from datetime import datetime
 from email.message import EmailMessage
 from html import escape
+import json
 import smtplib
 import ssl
 import threading
 from typing import TYPE_CHECKING
+import urllib.error
+import urllib.request
 
 from .. import APP_NAME_ZH, APP_VERSION
 from .models import StatusChange
 
 if TYPE_CHECKING:
     from .storage import TrackerStore
+
+RESEND_API_URL = "https://api.resend.com/emails"
+RESEND_DEFAULT_FROM = "Taomu Tracker <onboarding@resend.dev>"
 
 
 @dataclass(frozen=True)
@@ -29,10 +35,38 @@ class SmtpPreset:
 
 
 SMTP_PRESETS: tuple[SmtpPreset, ...] = (
-    SmtpPreset("qq", "QQ 邮箱 (smtp.qq.com : 465 SSL)", "smtp.qq.com", 465, True, "请填写 QQ 邮箱设置中生成的 16 位 SMTP 授权码，而非 QQ 登录密码。"),
-    SmtpPreset("163", "网易 163 邮箱 (smtp.163.com : 465 SSL)", "smtp.163.com", 465, True, "请填写 163 邮箱 POP3/SMTP 授权码。"),
-    SmtpPreset("gmail", "Gmail (smtp.gmail.com : 465 SSL)", "smtp.gmail.com", 465, True, "需在 Google 账号开启两步验证后生成 16 位应用专用密码（App Password）。"),
-    SmtpPreset("outlook", "Outlook / Office 365 (587 STARTTLS)", "smtp.office365.com", 587, False, "使用 STARTTLS（587 端口），部分高校邮箱需开启 SMTP AUTH。"),
+    SmtpPreset(
+        "qq",
+        "QQ 邮箱 (smtp.qq.com : 465 SSL)",
+        "smtp.qq.com",
+        465,
+        True,
+        "请填写 QQ 邮箱设置中生成的 16 位 SMTP 授权码，而非 QQ 登录密码。",
+    ),
+    SmtpPreset(
+        "163",
+        "网易 163 邮箱 (smtp.163.com : 465 SSL)",
+        "smtp.163.com",
+        465,
+        True,
+        "请填写 163 邮箱 POP3/SMTP 授权码。",
+    ),
+    SmtpPreset(
+        "gmail",
+        "Gmail (smtp.gmail.com : 465 SSL)",
+        "smtp.gmail.com",
+        465,
+        True,
+        "需在 Google 账号开启两步验证后生成 16 位应用专用密码（App Password）。",
+    ),
+    SmtpPreset(
+        "outlook",
+        "Outlook / Office 365 (587 STARTTLS)",
+        "smtp.office365.com",
+        587,
+        False,
+        "使用 STARTTLS（587 端口），部分高校邮箱需开启 SMTP AUTH。",
+    ),
     SmtpPreset("custom", "自定义 SMTP 服务器", "", 465, True, "手动填写高校或企业邮箱的 SMTP 服务器地址与端口。"),
 )
 
@@ -42,19 +76,27 @@ SMTP_PRESET_MAP: dict[str, SmtpPreset] = {p.id: p for p in SMTP_PRESETS}
 @dataclass
 class EmailConfig:
     enabled: bool
-    smtp_host: str
-    smtp_port: int
-    use_ssl: bool
-    sender: str
-    password: str
-    recipient: str
+    provider: str = "resend"  # "resend" | "smtp"
+    # Resend fields
+    resend_api_key: str = ""
+    resend_from: str = RESEND_DEFAULT_FROM
+    # SMTP fields
+    smtp_host: str = ""
+    smtp_port: int = 465
+    use_ssl: bool = True
+    sender: str = ""
+    password: str = ""
+    # Shared
+    recipient: str = ""
 
     def is_ready(self) -> bool:
+        if self.provider == "resend":
+            return bool(self.resend_api_key.strip() and self.recipient.strip())
         return bool(self.smtp_host.strip() and self.sender.strip() and self.password and self.recipient.strip())
 
 
-def build_change_email(changes: list[StatusChange], sender: str, recipient: str) -> EmailMessage:
-    """Construct a clean multipart (plain + HTML) email summarizing manuscript status transitions."""
+def render_change_email_parts(changes: list[StatusChange]) -> tuple[str, str, str]:
+    """Build (subject, plain_text, html_body) for a batch of manuscript status transitions."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     first = changes[0].manuscript
     if len(changes) == 1:
@@ -113,42 +155,105 @@ def build_change_email(changes: list[StatusChange], sender: str, recipient: str)
   <table width="100%" cellpadding="0" cellspacing="0" style="max-width:640px;margin:0 auto;background:#FFFFFF;border:1px solid #E5E1D8;border-radius:12px;overflow:hidden;">
     <tr>
       <td style="background:#1E293B;color:#FFFFFF;padding:18px 20px;">
-        <div style="font-size:17px;font-weight:700;">{APP_NAME_ZH} · 稿件状态变更提醒</div>
+        <div style="font-size:17px;font-weight:700;">{APP_NAME_ZH} - 稿件状态变更提醒</div>
         <div style="font-size:12px;color:#CBD5E1;margin-top:4px;">检测时间：{now_str}，共 {len(changes)} 条更新</div>
       </td>
     </tr>
     {''.join(html_rows)}
     <tr>
       <td style="padding:12px 20px;font-size:11px;color:#94A3B8;background:#FAF9F6;">
-        本邮件由本机运行的 {APP_NAME_ZH} v{APP_VERSION} 直接通过您配置的 SMTP 邮箱发送。
+        本邮件由本机运行的 {APP_NAME_ZH} v{APP_VERSION} 自动发送。
       </td>
     </tr>
   </table>
 </body>
 </html>"""
+    return subject, "\n".join(plain_lines), html_body
 
+
+def build_change_email(changes: list[StatusChange], sender: str, recipient: str) -> EmailMessage:
+    """Construct an EmailMessage for SMTP transport."""
+    subject, plain_text, html_body = render_change_email_parts(changes)
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = sender.strip()
     msg["To"] = recipient.strip()
-    msg.set_content("\n".join(plain_lines))
+    msg.set_content(plain_text)
     msg.add_alternative(html_body, subtype="html")
     return msg
 
 
-def build_test_email(sender: str, recipient: str) -> EmailMessage:
+def render_test_email_parts() -> tuple[str, str, str]:
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    msg = EmailMessage()
-    msg["Subject"] = f"[{APP_NAME_ZH}] 邮件提醒配置测试成功"
-    msg["From"] = sender.strip()
-    msg["To"] = recipient.strip()
-    msg.set_content(
+    subject = f"[{APP_NAME_ZH}] 邮件提醒配置测试成功"
+    plain = (
         f"你好！这是一封来自 {APP_NAME_ZH} v{APP_VERSION} 的测试邮件。\n"
         f"发送时间：{now_str}\n\n"
-        "当你的投稿状态发生变更（例如进入 Under Review、Decision in Process、Revision 或 Accepted）时，"
-        "软件会自动向此邮箱发送通知。"
+        "当你的投稿状态发生变更（如进入 Under Review、Decision in Process、Revision 或 Accepted）时，"
+        "软件会自动向此邮箱发送提醒。"
     )
-    return msg
+    html = f"""<!doctype html>
+<html>
+<body style="margin:0;padding:24px;background:#F7F6F3;font-family:'Microsoft YaHei','Segoe UI',sans-serif;">
+  <div style="max-width:560px;margin:0 auto;background:#FFFFFF;border:1px solid #E5E1D8;border-radius:12px;overflow:hidden;">
+    <div style="background:#1E293B;color:#FFFFFF;padding:18px 20px;font-size:16px;font-weight:700;">
+      {APP_NAME_ZH} - 邮件提醒测试成功
+    </div>
+    <div style="padding:18px 20px;color:#334155;font-size:14px;line-height:1.7;">
+      <p style="margin-top:0;">你好！这封邮件说明你的提醒通道已配置就绪。</p>
+      <p>之后只要论文状态变动（例如进入 <strong>Under Review</strong>、<strong>Decision</strong>、<strong>Revision</strong> 或 <strong>Accepted</strong>），桃牧投稿追踪都会第一时间发送提醒到此邮箱。</p>
+      <p style="font-size:12px;color:#94A3B8;margin-bottom:0;">发送时间：{now_str} | Taomu v{APP_VERSION}</p>
+    </div>
+  </div>
+</body>
+</html>"""
+    return subject, plain, html
+
+
+def send_via_resend(
+    *,
+    api_key: str,
+    sender_from: str,
+    recipient: str,
+    subject: str,
+    plain_text: str,
+    html_body: str,
+    timeout: int = 15,
+) -> dict:
+    """Send an email via Resend HTTPS API (free tier: 3,000 emails/month, 100/day)."""
+    payload = {
+        "from": (sender_from or RESEND_DEFAULT_FROM).strip(),
+        "to": [r.strip() for r in recipient.split(",") if r.strip()],
+        "subject": subject,
+        "text": plain_text,
+        "html": html_body,
+    }
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        RESEND_API_URL,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {api_key.strip()}",
+            "Content-Type": "application/json",
+            "User-Agent": f"TaomuManuscriptTracker/{APP_VERSION}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        detail = body
+        try:
+            detail = json.loads(body).get("message") or body
+        except Exception:
+            pass
+        if exc.code == 403 and "onboarding@resend.dev" in (sender_from or RESEND_DEFAULT_FROM):
+            raise RuntimeError(
+                f"Resend 返回 403：{detail}（免费测试发件人 onboarding@resend.dev 仅允许发送到你注册 Resend 时使用的邮箱）"
+            ) from exc
+        raise RuntimeError(f"Resend 接口返回 HTTP {exc.code}：{detail}") from exc
 
 
 def send_smtp_email(config: EmailConfig, msg: EmailMessage, timeout: int = 15) -> None:
@@ -171,15 +276,43 @@ def send_smtp_email(config: EmailConfig, msg: EmailMessage, timeout: int = 15) -
             server.send_message(msg)
 
 
-def send_test_email(config: EmailConfig) -> None:
-    msg = build_test_email(config.sender, config.recipient)
+def send_email(config: EmailConfig, subject: str, plain_text: str, html_body: str) -> None:
+    """Unified dispatch across Resend HTTPS API and SMTP."""
+    if not config.is_ready():
+        if config.provider == "resend":
+            raise ValueError("请填写 Resend API Key（re_ 开头）和收件邮箱。")
+        raise ValueError("请填写 SMTP 服务器、发件邮箱、授权码和收件邮箱。")
+    if config.provider == "resend":
+        send_via_resend(
+            api_key=config.resend_api_key,
+            sender_from=config.resend_from or RESEND_DEFAULT_FROM,
+            recipient=config.recipient,
+            subject=subject,
+            plain_text=plain_text,
+            html_body=html_body,
+        )
+        return
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = config.sender.strip()
+    msg["To"] = config.recipient.strip()
+    msg.set_content(plain_text)
+    msg.add_alternative(html_body, subtype="html")
     send_smtp_email(config, msg)
+
+
+def send_test_email(config: EmailConfig) -> None:
+    subject, plain_text, html_body = render_test_email_parts()
+    send_email(config, subject, plain_text, html_body)
 
 
 def load_email_config(store: TrackerStore) -> EmailConfig:
     cfg = store.get_settings()
     return EmailConfig(
         enabled=bool(cfg.get("email_notify_enabled", False)),
+        provider=str(cfg.get("email_provider", "resend")),
+        resend_api_key=store.get_resend_api_key(),
+        resend_from=str(cfg.get("resend_from", RESEND_DEFAULT_FROM)) or RESEND_DEFAULT_FROM,
         smtp_host=str(cfg.get("email_smtp_host", "")),
         smtp_port=int(cfg.get("email_smtp_port", 465)),
         use_ssl=bool(cfg.get("email_use_ssl", True)),
@@ -199,9 +332,10 @@ def send_changes_async(store: TrackerStore, changes: list[StatusChange]) -> None
 
     def _job() -> None:
         try:
-            msg = build_change_email(changes, config.sender, config.recipient)
-            send_smtp_email(config, msg)
-            store.add_log("info", "邮件提醒", f"已向 {config.recipient} 发送 {len(changes)} 条状态更新邮件")
+            subject, plain_text, html_body = render_change_email_parts(changes)
+            send_email(config, subject, plain_text, html_body)
+            via = "Resend" if config.provider == "resend" else "SMTP"
+            store.add_log("info", "邮件提醒", f"已通过 {via} 向 {config.recipient} 发送 {len(changes)} 条状态更新邮件")
         except Exception as exc:
             store.add_log("error", "邮件提醒", f"状态提醒邮件发送失败：{exc}")
 

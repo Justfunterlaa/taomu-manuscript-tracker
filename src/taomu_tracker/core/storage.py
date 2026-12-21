@@ -32,6 +32,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "browser_channel": "auto",
     "headless_poll": False,
     "email_notify_enabled": False,
+    "email_provider": "resend",
+    "resend_from": "Taomu Tracker <onboarding@resend.dev>",
+    "resend_api_key_enc": "",
     "email_preset": "qq",
     "email_smtp_host": "smtp.qq.com",
     "email_smtp_port": 465,
@@ -174,6 +177,19 @@ class TrackerStore:
     def set_email_password(self, password: str) -> None:
         token = self._vault.encrypt_str(password) if password else ""
         self.save_settings({"email_password_enc": token})
+
+    def get_resend_api_key(self) -> str:
+        enc = str(self.get_settings().get("resend_api_key_enc", ""))
+        if not enc:
+            return ""
+        try:
+            return self._vault.decrypt_str(enc)
+        except Exception:
+            return ""
+
+    def set_resend_api_key(self, api_key: str) -> None:
+        token = self._vault.encrypt_str(api_key) if api_key else ""
+        self.save_settings({"resend_api_key_enc": token})
 
     # ───────────────────────── Accounts ─────────────────────────
 

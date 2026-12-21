@@ -26,7 +26,7 @@
 - 多平台适配器架构：内置 11 个学术投稿平台适配器，涵盖主流期刊、顶会、预印本与自定义网页。
 - 免额外浏览器内核体积：自动复用本机预装的 Microsoft Edge 或 Google Chrome 持久会话，也可无缝切换至 Playwright Chromium。
 - 零密码纯网页登录：无需在软件内填写任何邮箱与密码，点击出版社卡片直接弹出真实官方网页登录，原生兼容邮箱、ORCID、高校 SSO 与双因素认证，登录进入稿件页后实时同步。
-- 状态变更桌面与邮箱双提醒：检测到稿件进入 `With Editor`、`Under Review`、`Decision`、`Revision` 或 `Accepted` 等状态时，支持 Windows 原生桌面提醒与 SMTP 邮件提醒，内置 QQ 邮箱、163 邮箱、Gmail 与 Outlook 快捷预设。
+- 状态变更桌面与邮箱双提醒：检测到稿件进入 `With Editor`、`Under Review`、`Decision`、`Revision` 或 `Accepted` 等状态时，支持 Windows 原生桌面通知与邮件提醒；邮件提醒原生内置 **Resend 免费 API**（免域名、每月免费 3000 封、走 HTTPS 不挑校园网）及 QQ / 163 / Gmail / Outlook SMTP 预设。
 - 状态时间线与导出：自动识别状态跃迁并生成时间线，支持一键导出 Markdown 汇报文档，以及基于 PBKDF2 与 AES-256-GCM 的加密备份迁移。
 - 严格只读访问：软件只读取作者稿件列表页与公开状态接口，不执行任何投稿、修改或撤稿操作。
 

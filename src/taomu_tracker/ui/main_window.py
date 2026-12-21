@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pathlib
 
-from PyQt6.QtCore import QThread, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QCloseEvent, QColor, QIcon, QPixmap
+from PyQt6.QtCore import QThread, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QAction, QCloseEvent, QColor, QDesktopServices, QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -41,6 +41,7 @@ from ..adapters.base import AdapterMeta
 from ..core.browser import InteractiveLoginResult
 from ..core.models import CheckResult, ManuscriptRecord, PortalAccount, Stage, StatusChange
 from ..core.notifier import (
+    RESEND_DEFAULT_FROM,
     SMTP_PRESET_MAP,
     SMTP_PRESETS,
     EmailConfig,
@@ -591,19 +592,62 @@ class MainWindow(QMainWindow):
         form.addRow("", save_row)
         layout.addWidget(card)
 
-        # Card 2: Email status-change notification (SMTP)
+        # Card 2: Email status-change notification (Resend HTTPS API or SMTP)
         ecard = QFrame()
         ecard.setProperty("class", "Card")
-        eform = QFormLayout(ecard)
-        eform.setContentsMargins(18, 16, 18, 16)
-        eform.setSpacing(10)
+        elayout = QVBoxLayout(ecard)
+        elayout.setContentsMargins(18, 16, 18, 16)
+        elayout.setSpacing(10)
 
-        sec2 = QLabel("状态变更邮箱提醒（SMTP）")
+        sec2 = QLabel("状态变更邮箱提醒")
         sec2.setStyleSheet("font-size: 14px; font-weight: 700;")
-        eform.addRow(sec2)
+        elayout.addWidget(sec2)
 
         self._email_enable_cb = QCheckBox("检测到稿件状态变化（如进入 Under Review / Revision / Accepted）时自动发邮件提醒")
-        eform.addRow(self._email_enable_cb)
+        elayout.addWidget(self._email_enable_cb)
+
+        mode_form = QFormLayout()
+        mode_form.setSpacing(10)
+        self._email_provider_combo = QComboBox()
+        self._email_provider_combo.addItem("Resend 免费 API（推荐：免域名、每月 3000 封、不限校园网端口）", "resend")
+        self._email_provider_combo.addItem("传统 SMTP 邮箱（QQ / 163 / Gmail / Outlook）", "smtp")
+        self._email_provider_combo.currentIndexChanged.connect(self._on_email_provider_changed)
+        mode_form.addRow("发信方式：", self._email_provider_combo)
+        elayout.addLayout(mode_form)
+
+        # Panel A: Resend HTTPS API
+        self._resend_panel = QWidget()
+        rform = QFormLayout(self._resend_panel)
+        rform.setContentsMargins(0, 2, 0, 2)
+        rform.setSpacing(10)
+
+        guide_row = QHBoxLayout()
+        guide_lbl = QLabel("免费注册 resend.com 创建 API Key 即可；默认发件人可直接发往你的 Resend 注册邮箱。")
+        guide_lbl.setWordWrap(True)
+        guide_lbl.setProperty("class", "MutedText")
+        guide_lbl.setStyleSheet("font-size: 12px;")
+        open_resend_btn = QPushButton("获取免费 API Key")
+        open_resend_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_resend_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl("https://resend.com/api-keys")))
+        guide_row.addWidget(guide_lbl, 1)
+        guide_row.addWidget(open_resend_btn)
+        rform.addRow("", guide_row)
+
+        self._resend_key_edit = QLineEdit()
+        self._resend_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._resend_key_edit.setPlaceholderText("填写 re_ 开头的 Resend API Key（本机 DPAPI 加密保存）")
+        rform.addRow("Resend API Key：", self._resend_key_edit)
+
+        self._resend_from_edit = QLineEdit(RESEND_DEFAULT_FROM)
+        self._resend_from_edit.setPlaceholderText(RESEND_DEFAULT_FROM)
+        rform.addRow("发件人地址：", self._resend_from_edit)
+        elayout.addWidget(self._resend_panel)
+
+        # Panel B: Traditional SMTP
+        self._smtp_panel = QWidget()
+        eform = QFormLayout(self._smtp_panel)
+        eform.setContentsMargins(0, 2, 0, 2)
+        eform.setSpacing(10)
 
         self._email_preset_combo = QComboBox()
         for preset in SMTP_PRESETS:
@@ -641,10 +685,14 @@ class MainWindow(QMainWindow):
         self._email_pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self._email_pwd_edit.setPlaceholderText("SMTP 授权码 / 应用专用密码（本机 DPAPI 加密保存，留空则保持不变）")
         eform.addRow("邮箱授权码：", self._email_pwd_edit)
+        elayout.addWidget(self._smtp_panel)
 
+        # Shared recipient & action buttons
+        rec_form = QFormLayout()
+        rec_form.setSpacing(10)
         self._email_recipient_edit = QLineEdit()
-        self._email_recipient_edit.setPlaceholderText("接收提醒的邮箱（留空则默认发给发件邮箱自己）")
-        eform.addRow("收件邮箱：", self._email_recipient_edit)
+        self._email_recipient_edit.setPlaceholderText("接收状态更新提醒的邮箱地址（使用 Resend 默认发件人时填你的注册邮箱）")
+        rec_form.addRow("收件邮箱：", self._email_recipient_edit)
 
         email_btns = QHBoxLayout()
         email_btns.setSpacing(10)
@@ -657,7 +705,8 @@ class MainWindow(QMainWindow):
         email_btns.addWidget(save_email_btn)
         email_btns.addWidget(self._test_email_btn)
         email_btns.addStretch(1)
-        eform.addRow("", email_btns)
+        rec_form.addRow("", email_btns)
+        elayout.addLayout(rec_form)
         layout.addWidget(ecard)
 
         # Card 3: Data directory & encrypted backup
@@ -870,6 +919,20 @@ class MainWindow(QMainWindow):
 
         # Email controls
         self._email_enable_cb.setChecked(bool(cfg.get("email_notify_enabled", False)))
+        prov = str(cfg.get("email_provider", "resend"))
+        prov_idx = self._email_provider_combo.findData(prov)
+        self._email_provider_combo.blockSignals(True)
+        if prov_idx >= 0:
+            self._email_provider_combo.setCurrentIndex(prov_idx)
+        self._email_provider_combo.blockSignals(False)
+
+        self._resend_from_edit.setText(str(cfg.get("resend_from", RESEND_DEFAULT_FROM)) or RESEND_DEFAULT_FROM)
+        has_rkey = bool(cfg.get("resend_api_key_enc", ""))
+        self._resend_key_edit.setText("")
+        self._resend_key_edit.setPlaceholderText(
+            "已本机加密保存（留空则保持原 API Key 不变）" if has_rkey else "填写 re_ 开头的 Resend API Key（本机 DPAPI 加密保存）"
+        )
+
         pidx = self._email_preset_combo.findData(str(cfg.get("email_preset", "qq")))
         self._email_preset_combo.blockSignals(True)
         if pidx >= 0:
@@ -887,6 +950,12 @@ class MainWindow(QMainWindow):
         self._email_pwd_edit.setPlaceholderText(
             "已本机加密保存（留空则保持原授权码不变）" if has_pwd else "SMTP 授权码 / 应用专用密码（本机 DPAPI 加密保存）"
         )
+        self._on_email_provider_changed(0)
+
+    def _on_email_provider_changed(self, _index: int) -> None:
+        is_resend = str(self._email_provider_combo.currentData()) == "resend"
+        self._resend_panel.setVisible(is_resend)
+        self._smtp_panel.setVisible(not is_resend)
 
     def _on_email_preset_changed(self, _index: int) -> None:
         pid = str(self._email_preset_combo.currentData())
@@ -1048,12 +1117,18 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("常规设置已保存。")
 
     def _collect_email_form(self) -> EmailConfig:
+        provider = str(self._email_provider_combo.currentData())
         sender = self._email_sender_edit.text().strip()
-        recipient = self._email_recipient_edit.text().strip() or sender
+        recipient = self._email_recipient_edit.text().strip() or (sender if provider == "smtp" else "")
         pwd_input = self._email_pwd_edit.text().strip()
         password = pwd_input if pwd_input else self._store.get_email_password()
+        rkey_input = self._resend_key_edit.text().strip()
+        resend_key = rkey_input if rkey_input else self._store.get_resend_api_key()
         return EmailConfig(
             enabled=self._email_enable_cb.isChecked(),
+            provider=provider,
+            resend_api_key=resend_key,
+            resend_from=self._resend_from_edit.text().strip() or RESEND_DEFAULT_FROM,
             smtp_host=self._smtp_host_edit.text().strip(),
             smtp_port=self._smtp_port_spin.value(),
             use_ssl=self._smtp_ssl_cb.isChecked(),
@@ -1067,6 +1142,8 @@ class MainWindow(QMainWindow):
         self._store.save_settings(
             {
                 "email_notify_enabled": cfg.enabled,
+                "email_provider": cfg.provider,
+                "resend_from": cfg.resend_from,
                 "email_preset": str(self._email_preset_combo.currentData()),
                 "email_smtp_host": cfg.smtp_host,
                 "email_smtp_port": cfg.smtp_port,
@@ -1075,6 +1152,8 @@ class MainWindow(QMainWindow):
                 "email_recipient": cfg.recipient,
             }
         )
+        if self._resend_key_edit.text().strip():
+            self._store.set_resend_api_key(self._resend_key_edit.text().strip())
         if self._email_pwd_edit.text().strip():
             self._store.set_email_password(self._email_pwd_edit.text().strip())
         self._load_settings_controls()
@@ -1085,7 +1164,12 @@ class MainWindow(QMainWindow):
             return
         cfg = self._collect_email_form()
         if not cfg.is_ready():
-            QMessageBox.warning(self, "配置不完整", "请填写 SMTP 服务器、发件邮箱与邮箱授权码后再测试发送。")
+            tip = (
+                "请填写 Resend API Key（re_ 开头）与收件邮箱后再测试发送。"
+                if cfg.provider == "resend"
+                else "请填写 SMTP 服务器、发件邮箱与邮箱授权码后再测试发送。"
+            )
+            QMessageBox.warning(self, "配置不完整", tip)
             return
         self._test_email_btn.setEnabled(False)
         self._test_email_btn.setText("正在发送...")

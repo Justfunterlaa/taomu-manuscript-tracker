@@ -11,6 +11,7 @@ from taomu_tracker.core.notifier import (
     EmailConfig,
     build_change_email,
     load_email_config,
+    send_email,
     send_smtp_email,
 )
 from taomu_tracker.core.storage import TrackerStore
@@ -48,6 +49,7 @@ class TestEmailNotifier(unittest.TestCase):
             store.save_settings(
                 {
                     "email_notify_enabled": True,
+                    "email_provider": "smtp",
                     "email_smtp_host": "smtp.qq.com",
                     "email_smtp_port": 465,
                     "email_use_ssl": True,
@@ -68,6 +70,7 @@ class TestEmailNotifier(unittest.TestCase):
         mock_ssl.return_value.__enter__.return_value = server
         cfg = EmailConfig(
             enabled=True,
+            provider="smtp",
             smtp_host="smtp.qq.com",
             smtp_port=465,
             use_ssl=True,
@@ -89,6 +92,32 @@ class TestEmailNotifier(unittest.TestCase):
         send_smtp_email(cfg, msg)
         server.login.assert_called_once_with("me@qq.com", "secret")
         server.send_message.assert_called_once()
+
+    @patch("taomu_tracker.core.notifier.urllib.request.urlopen")
+    def test_send_via_resend_api_and_key_persistence(self, mock_urlopen):
+        import json
+
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = b'{"id":"em_123"}'
+        mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+            store = TrackerStore(p / "resend.db", SecretVault(p / "v.key"))
+            store.save_settings({"email_notify_enabled": True, "email_provider": "resend", "email_recipient": "author@uni.edu"})
+            store.set_resend_api_key("re_live_demo_key_999")
+            cfg = load_email_config(store)
+            self.assertEqual(cfg.provider, "resend")
+            self.assertEqual(cfg.resend_api_key, "re_live_demo_key_999")
+            self.assertTrue(cfg.is_ready())
+
+            send_email(cfg, "Status Update", "Plain body", "<p>HTML body</p>")
+            req = mock_urlopen.call_args[0][0]
+            self.assertEqual(req.full_url, "https://api.resend.com/emails")
+            self.assertEqual(req.headers["Authorization"], "Bearer re_live_demo_key_999")
+            body = json.loads(req.data.decode("utf-8"))
+            self.assertEqual(body["to"], ["author@uni.edu"])
+            self.assertIn("onboarding@resend.dev", body["from"])
 
 
 if __name__ == "__main__":
