@@ -111,7 +111,12 @@ def extract_rex_manuscripts(html: str, default_journal: str, base_url: str = "")
                 continue
             i += 1
 
-        if not status:
+        # Skip dashboard filter dropdowns ("Submission Status: All Submission Statuses")
+        # and require at least a Manuscript ID or submission date to confirm a real submission card.
+        low_status = status.lower()
+        if not status or low_status.startswith("all ") or low_status in ("select", "any", "status"):
+            continue
+        if not mid and not submitted:
             continue
 
         back_limit = max(0, pos - 8)
@@ -132,8 +137,14 @@ def extract_rex_manuscripts(html: str, default_journal: str, base_url: str = "")
                     "submission started",
                     "manuscript id",
                     "find a publication",
+                    "author role",
+                    "all publications",
+                    "all submission",
+                    "all roles",
+                    "sort by",
+                    "filter by",
                 )
-            ):
+            ) or low in ("publication", "publications", "filter", "search", "status"):
                 break
             if low in _PAPER_TYPES or len(cand) < 4:
                 continue
@@ -143,7 +154,7 @@ def extract_rex_manuscripts(html: str, default_journal: str, base_url: str = "")
         journal = default_journal
         title = ""
         if len(header_lines) >= 2:
-            journal = header_lines[0]
+            journal = header_lines[-2]
             title = header_lines[-1]
         elif len(header_lines) == 1:
             title = header_lines[0]
@@ -151,7 +162,7 @@ def extract_rex_manuscripts(html: str, default_journal: str, base_url: str = "")
         if not title and not mid:
             continue
 
-        detail_url = overview_hrefs[card_idx] if card_idx < len(overview_hrefs) else base_url
+        detail_url = overview_hrefs[len(results)] if len(results) < len(overview_hrefs) else base_url
         results.append(
             ParsedManuscript(
                 journal=journal,

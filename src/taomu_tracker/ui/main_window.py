@@ -287,9 +287,9 @@ class MainWindow(QMainWindow):
         filter_row.addStretch(1)
         layout.addLayout(filter_row)
 
-        self._ms_table = QTableWidget(0, 6)
+        self._ms_table = QTableWidget(0, 5)
         self._ms_table.setHorizontalHeaderLabels(
-            ["期刊 / 会议", "稿件号", "论文标题", "投稿阶段", "原始状态", "更新日期"]
+            ["期刊 / 会议", "稿件号", "论文标题", "当前状态", "更新日期"]
         )
         self._ms_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._ms_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -298,13 +298,11 @@ class MainWindow(QMainWindow):
         self._ms_table.setShowGrid(True)
         hdr = self._ms_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        hdr.resizeSection(0, 175)
+        hdr.resizeSection(0, 210)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
-        hdr.resizeSection(4, 175)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self._ms_table.doubleClicked.connect(self._on_open_selected_manuscript)
         layout.addWidget(self._ms_table, 1)
 
@@ -805,15 +803,25 @@ class MainWindow(QMainWindow):
                 j_item.setForeground(QColor("#E06A4B"))
             id_item = QTableWidgetItem(m.manuscript_id or "—")
             title_item = QTableWidgetItem(m.title)
-            stage_item = QTableWidgetItem(m.stage.label_bilingual)
-            stage_item.setForeground(QColor(m.stage.color_hex))
-            status_item = QTableWidgetItem(m.raw_status)
+            status_display = self._format_status_cell(m)
+            status_item = QTableWidgetItem(status_display)
+            status_item.setForeground(QColor(m.stage.color_hex))
             date_item = QTableWidgetItem(m.updated_date or m.submitted_date or m.status_changed_at[:10])
 
-            for col, item in enumerate((j_item, id_item, title_item, stage_item, status_item, date_item)):
-                item.setToolTip(m.raw_status if col in (3, 4) else m.title)
+            for col, item in enumerate((j_item, id_item, title_item, status_item, date_item)):
+                item.setToolTip(m.raw_status if col == 3 else (m.journal if col == 0 else m.title))
                 self._ms_table.setItem(row, col, item)
-            self._ms_table.setRowHeight(row, 40)
+            self._ms_table.setRowHeight(row, 42)
+
+    @staticmethod
+    def _format_status_cell(m: ManuscriptRecord) -> str:
+        """Render a concise non-redundant status label combining Chinese stage and raw status."""
+        raw = m.raw_status.strip()
+        en = m.stage.label_en
+        zh = m.stage.label_zh
+        if not raw or raw.lower() == en.lower() or raw == zh:
+            return f"{zh} ({en})"
+        return f"{zh} ({raw})"
 
     def _render_connected_accounts(self) -> None:
         while self._connected_container.count():

@@ -175,6 +175,11 @@ class TestAdapters(unittest.TestCase):
         <html>
           <head><title>My Submissions | IEEE Publishing</title></head>
           <body>
+            <div class="filters">
+              <div>Publication</div><div>All Publications</div>
+              <div>Submission Status</div><div>All Submission Statuses</div>
+              <div>Author Role</div><div>All Roles</div>
+            </div>
             <div class="card">
               <div>IEEE Transactions on Neural Networks and Learning Systems</div>
               <div>Regular Paper</div>
