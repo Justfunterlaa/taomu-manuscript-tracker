@@ -21,7 +21,14 @@ from .models import (
     StatusChange,
     StatusEvent,
 )
-from .normalize import build_manuscript_uid, classify_stage, clean_text, normalize_date
+from .normalize import (
+    build_manuscript_uid,
+    classify_stage,
+    clean_text,
+    is_boilerplate_text,
+    normalize_date,
+    normalize_status_text,
+)
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "poll_interval_minutes": 60,
@@ -425,7 +432,10 @@ class TrackerStore:
                 journal = clean_text(item.journal) or account.display_name
                 mid = clean_text(item.manuscript_id)
                 title = clean_text(item.title) or mid or "Untitled Manuscript"
-                raw_status = clean_text(item.raw_status) or "Unknown"
+                raw_status = normalize_status_text(item.raw_status) or "Unknown"
+                # Reject obvious portal boilerplate rows (e.g. "Submission overview" / help copy)
+                if is_boilerplate_text(raw_status) or (not mid and is_boilerplate_text(title)):
+                    continue
                 stage = classify_stage(raw_status)
                 sub_date = normalize_date(item.submitted_date)
                 upd_date = normalize_date(item.updated_date)
@@ -437,6 +447,8 @@ class TrackerStore:
                 ).fetchone()
 
                 if existing is None:
+                    if is_boilerplate_text(title):
+                        continue
                     unseen_flag = 0 if is_first_sync else 1
                     conn.execute(
                         """
@@ -478,8 +490,14 @@ class TrackerStore:
                         )
                         changes.append(StatusChange(manuscript=rec, old_status="", new_status=raw_status, is_new=True))
                 else:
+                    # Preserve richer existing metadata if a fallback scrape returned generic portal labels or helper copy.
+                    if journal == account.display_name and existing["journal"] and existing["journal"] != account.display_name:
+                        journal = existing["journal"]
+                    if is_boilerplate_text(title) and existing["title"] and not is_boilerplate_text(existing["title"]):
+                        title = existing["title"]
+
                     old_status = existing["raw_status"]
-                    changed = old_status != raw_status
+                    changed = normalize_status_text(old_status).lower() != raw_status.lower()
                     new_changed_at = now if changed else existing["status_changed_at"]
                     unseen_flag = 1 if changed else existing["unseen"]
                     conn.execute(

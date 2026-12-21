@@ -443,7 +443,20 @@ class BrowserSessionManager:
                     # Always restore interactive login windows onto the visible screen.
                     args.extend(["--window-position=120,70", "--window-size=1280,860"])
 
-                for channel in _channel_candidates(self._preferred_channel):
+                candidates = _channel_candidates(self._preferred_channel)
+                if (self._preferred_channel or "auto").lower().strip() == "auto":
+                    # Stay pinned to whichever browser channel already holds an encrypted session vault
+                    # so auto mode never drifts to an empty Edge/Chrome profile across restarts.
+                    candidates = sorted(
+                        candidates,
+                        key=lambda ch: (
+                            self._session_file(ch).exists(),
+                            self._session_file(ch).stat().st_mtime if self._session_file(ch).exists() else 0.0,
+                        ),
+                        reverse=True,
+                    )
+
+                for channel in candidates:
                     chan_dir = self._profile_dir / f"profile_{channel or 'chromium'}"
                     chan_dir.mkdir(parents=True, exist_ok=True)
                     kwargs: dict[str, Any] = {

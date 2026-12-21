@@ -18,7 +18,13 @@ from playwright.sync_api import Page
 
 from ..core.browser import BrowserSessionManager, collect_frame_snapshots, wait_for_stable_page
 from ..core.models import CheckResult, ParsedManuscript, PortalAccount, Stage
-from ..core.normalize import classify_stage, clean_text, normalize_date
+from ..core.normalize import (
+    classify_stage,
+    clean_text,
+    is_boilerplate_text,
+    normalize_date,
+    normalize_status_text,
+)
 from .base import AdapterField, AdapterMeta, BasePortalAdapter, JournalPreset
 from .table_extractor import (
     extract_manuscripts_from_html,
@@ -259,15 +265,18 @@ def _card_js_extractor(page: Page, default_journal: str) -> list[ParsedManuscrip
         title = ""
         sub_date = ""
         for ln in lines:
-            if not status and len(ln) <= 90 and classify_stage(ln) != Stage.UNKNOWN:
-                status = ln
+            if is_boilerplate_text(ln):
+                continue
+            cand_status = normalize_status_text(ln)
+            if not status and len(cand_status) <= 80 and classify_stage(cand_status) != Stage.UNKNOWN:
+                status = cand_status
             elif not mid and len(ln) <= 45 and id_re.search(ln):
                 mid = id_re.search(ln).group(1)  # type: ignore[union-attr]
             elif not sub_date and re.search(
                 r"\b20\d{2}[-/]\d{1,2}[-/]\d{1,2}\b|\b\d{1,2}\s+[A-Za-z]{3}\s+20\d{2}\b", ln
             ):
                 sub_date = normalize_date(ln)
-            elif len(ln) > len(title) and len(ln) >= 16:
+            elif len(ln) > len(title) and len(ln) >= 16 and not is_boilerplate_text(ln):
                 title = ln
         if status and (title or mid):
             items.append(
@@ -291,6 +300,7 @@ def _poll_browser_portal(
     headless: bool = False,
     post_load_hook: Callable[[Page], None] | None = None,
     use_card_extractor: bool = False,
+    allow_js_fallback: bool = False,
 ) -> CheckResult:
     """Pure read-only session check: never auto-fills forms; asks the user to sign in via webpage when expired."""
     if not target_url:
@@ -338,7 +348,8 @@ def _poll_browser_portal(
             except Exception:
                 pass
 
-        def _extract_now(cur_h: str, cur_u: str) -> list[ParsedManuscript]:
+        def _extract_precision(cur_h: str, cur_u: str) -> list[ParsedManuscript]:
+            """Run deterministic HTML parsers only; never race stale HTML against live JS DOM."""
             found_items: list[ParsedManuscript] = []
             if use_card_extractor:
                 found_items.extend(extract_rex_manuscripts(cur_h, account.display_name, base_url=cur_u))
@@ -351,16 +362,14 @@ def _poll_browser_portal(
                             default_journal=account.display_name,
                         )
                     )
-            if not found_items and use_card_extractor:
-                found_items.extend(_card_js_extractor(page, account.display_name))
             return _dedupe_manuscripts(found_items)
 
-        deduped = _extract_now(html, cur_url)
+        deduped = _extract_precision(html, cur_url)
 
         # Modern React/SPA portals (IEEE ReX, Springer SNAPP, Wiley ReX) often render the page shell
-        # before the async submissions XHR finishes; wait up to 10s before concluding empty.
+        # before the async submissions XHR finishes; wait up to 12s using precision HTML parsing first.
         if not deduped and use_card_extractor:
-            spa_deadline = time.monotonic() + 10.0
+            spa_deadline = time.monotonic() + 12.0
             empty_hints = (
                 "no submissions",
                 "0 submissions",
@@ -390,12 +399,23 @@ def _poll_browser_portal(
                         needs_login=True,
                         message="会话未登录或已过期，请点击「打开网页登录」在弹出的网页中完成登录。",
                     )
-                deduped = _extract_now(html, cur_url)
+                deduped = _extract_precision(html, cur_url)
                 if deduped:
                     break
                 low_html = html.lower()
                 if any(hint in low_html for hint in empty_hints):
                     break
+
+        # Only after the full precision wait finishes empty, try generic JS card fallback on non-ReX portals.
+        if not deduped and use_card_extractor and allow_js_fallback:
+            try:
+                cur_url = page.url or cur_url
+                html = page.content() or html
+            except Exception:
+                pass
+            deduped = _extract_precision(html, cur_url)
+            if not deduped:
+                deduped = _card_js_extractor(page, account.display_name)
 
         # Persist renewed session cookies & OIDC tokens so sliding sessions stay alive across restarts.
         browser.save_context_session(ctx, pages=[page])
@@ -427,6 +447,7 @@ class _BaseBrowserAdapter(BasePortalAdapter):
     """Adds live and post-session HTML extraction from pages the user opened during webpage login."""
 
     use_card_fallback: bool = False
+    allow_heuristic_fallback: bool = True
 
     def parse_captured_snapshots(
         self,
@@ -442,7 +463,7 @@ class _BaseBrowserAdapter(BasePortalAdapter):
                 found = extract_rex_manuscripts(html, account.display_name, base_url=url)
             if not found:
                 found = extract_manuscripts_from_html(html, base_url=url, default_journal=account.display_name)
-            if not found and self.use_card_fallback:
+            if not found and self.use_card_fallback and self.allow_heuristic_fallback:
                 found = _extract_cards_from_html(html, account.display_name, base_url=url)
             if found:
                 collected.extend(found)
@@ -453,6 +474,7 @@ class IEEEAuthorPortalAdapter(_BaseBrowserAdapter):
     """Tracks submissions on IEEE Author Portal (Research Exchange) via direct webpage login."""
 
     use_card_fallback = True
+    allow_heuristic_fallback = False
     meta = AdapterMeta(
         id="ieee_portal",
         name="IEEE Author Portal",
@@ -482,6 +504,7 @@ class IEEEAuthorPortalAdapter(_BaseBrowserAdapter):
             target_url=account.portal_url or self.meta.default_url,
             headless=headless,
             use_card_extractor=True,
+            allow_js_fallback=False,
         )
 
 
@@ -563,6 +586,7 @@ class SpringerNatureAdapter(_BaseBrowserAdapter):
             target_url=account.portal_url or self.meta.default_url,
             headless=headless,
             use_card_extractor=True,
+            allow_js_fallback=True,
         )
 
 
@@ -602,6 +626,7 @@ class WileyAdapter(_BaseBrowserAdapter):
             target_url=account.portal_url or self.meta.default_url,
             headless=headless,
             use_card_extractor=True,
+            allow_js_fallback=True,
         )
 
 
@@ -638,6 +663,7 @@ class MDPIAdapter(_BaseBrowserAdapter):
             target_url=account.portal_url or self.meta.default_url,
             headless=headless,
             use_card_extractor=True,
+            allow_js_fallback=True,
         )
 
 

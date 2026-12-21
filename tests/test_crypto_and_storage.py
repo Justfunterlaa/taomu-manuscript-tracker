@@ -228,6 +228,61 @@ class TestCryptoAndStorage(unittest.TestCase):
             self.assertEqual(len(ctx2.init_scripts), 1)
             self.assertIn("https://ieee.submission.researchexchange.com", ctx2.init_scripts[0])
 
+    def test_storage_ignores_status_label_prefix_and_boilerplate_corruption(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = pathlib.Path(td)
+            store = TrackerStore(tmp_path / "guard.db", SecretVault(tmp_path / "vault.key"))
+            acct = store.upsert_account(
+                adapter_id="ieee_portal",
+                display_name="IEEE Author Portal",
+                portal_url="https://ieee.submission.researchexchange.com/submission/dashboard",
+            )
+            store.apply_check_result(
+                CheckResult(
+                    account_id=acct.id,
+                    ok=True,
+                    manuscripts=[
+                        ParsedManuscript(
+                            journal="IEEE Transactions on Neural Networks and Learning Systems",
+                            manuscript_id="TNNLS-2026-P-53338",
+                            title="Multi-Robot Task Planning via Error-Informed Process Reward Learning",
+                            raw_status="Under Review",
+                            submitted_date="2026-12-15",
+                        )
+                    ],
+                )
+            )
+            # Simulate a noisy fallback scrape with "Submission Status " prefix, generic journal name,
+            # boilerplate help copy as title, and a fake "Submission overview" entry.
+            noisy_changes = store.apply_check_result(
+                CheckResult(
+                    account_id=acct.id,
+                    ok=True,
+                    manuscripts=[
+                        ParsedManuscript(
+                            journal="IEEE Author Portal",
+                            manuscript_id="TNNLS-2026-P-53338",
+                            title="This submission is under consideration and cannot be edited. Further information will be emailed to you by the journal editorial office.",
+                            raw_status="Submission Status Under Review",
+                            submitted_date="2026-12-15",
+                        ),
+                        ParsedManuscript(
+                            journal="IEEE Author Portal",
+                            manuscript_id="",
+                            title="Submission overview",
+                            raw_status="Learn about what to do if your manuscript was rejected.",
+                        ),
+                    ],
+                )
+            )
+            self.assertEqual(noisy_changes, [])
+            recs = store.list_manuscripts()
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0].journal, "IEEE Transactions on Neural Networks and Learning Systems")
+            self.assertEqual(recs[0].title, "Multi-Robot Task Planning via Error-Informed Process Reward Learning")
+            self.assertEqual(recs[0].raw_status, "Under Review")
+            self.assertEqual(len(store.get_history(recs[0].uid)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

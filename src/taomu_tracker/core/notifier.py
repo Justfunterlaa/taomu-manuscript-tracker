@@ -179,6 +179,19 @@ def _days_since(date_str: str, now_dt: datetime) -> int | None:
         return None
 
 
+_STAGE_EMAIL_PRIORITY = {
+    "accepted": 0,
+    "revision": 1,
+    "decision": 2,
+    "under_review": 3,
+    "editorial": 4,
+    "submitted": 5,
+    "rejected": 6,
+    "withdrawn": 7,
+    "unknown": 8,
+}
+
+
 def render_change_email_parts(
     changes: list[StatusChange],
     histories: dict[str, list[StatusEvent]] | None = None,
@@ -187,6 +200,7 @@ def render_change_email_parts(
     now_dt = datetime.now()
     now_str = now_dt.strftime("%Y-%m-%d %H:%M")
     histories = histories or {}
+    changes = sorted(changes, key=lambda ch: _STAGE_EMAIL_PRIORITY.get(ch.manuscript.stage.value, 9))
     first = changes[0].manuscript
     first_short = abbreviate_journal(first.journal, first.manuscript_id)
 

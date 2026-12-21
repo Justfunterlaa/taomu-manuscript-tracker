@@ -168,11 +168,46 @@ def classify_stage(raw_status: str) -> Stage:
     return Stage.UNKNOWN
 
 
+_STATUS_LABEL_PREFIX_RE = re.compile(
+    r"^(?:submission\s+status|manuscript\s+status|current\s+status|paper\s+status|status|当前状态|稿件状态|状态)\s*[:：\-]?\s+",
+    re.IGNORECASE,
+)
+
+_BOILERPLATE_SUBSTRINGS = (
+    "this submission is under consideration",
+    "cannot be edited",
+    "further information will be emailed",
+    "learn about what to do if your manuscript",
+    "learn about what happens once your article",
+    "submission overview",
+    "find a publication",
+    "all publications",
+    "all submission statuses",
+)
+
+
 def clean_text(value: str | None) -> str:
     """Collapse repeated whitespace and strip control characters."""
     if not value:
         return ""
     return re.sub(r"\s+", " ", str(value)).strip()
+
+
+def normalize_status_text(raw: str | None) -> str:
+    """Clean raw status strings and strip accidental field-label prefixes like 'Submission Status '."""
+    text = clean_text(raw)
+    if not text:
+        return ""
+    stripped = _STATUS_LABEL_PREFIX_RE.sub("", text).strip()
+    return stripped or text
+
+
+def is_boilerplate_text(value: str | None) -> bool:
+    """Return True if text is known portal helper copy rather than a real manuscript title or status."""
+    low = clean_text(value).lower()
+    if not low:
+        return False
+    return any(tok in low for tok in _BOILERPLATE_SUBSTRINGS)
 
 
 def normalize_date(raw: str | None) -> str:
