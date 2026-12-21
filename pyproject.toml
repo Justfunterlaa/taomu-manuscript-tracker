@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "taomu-manuscript-tracker"
+version = "1.0.0"
+description = "Taomu Manuscript Tracker — Native Windows desktop application for tracking academic manuscript submissions."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+  { name = "Taomu" }
+]
+dependencies = [
+  "PyQt6>=6.6.0",
+  "playwright>=1.45.0",
+  "cryptography>=42.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+  "pyinstaller>=6.6.0",
+]
+
+[project.gui-scripts]
+taomu-tracker = "taomu_tracker.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
