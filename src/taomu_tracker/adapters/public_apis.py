@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -15,7 +14,7 @@ from ..core.models import CheckResult, ParsedManuscript, PortalAccount
 from ..core.normalize import clean_text, normalize_date
 from .base import AdapterField, AdapterMeta, BasePortalAdapter
 
-_USER_AGENT = "TaomuManuscriptTracker/1.0 (+https://github.com/Justfunterlaa/taomu-manuscript-tracker)"
+_USER_AGENT = "TaomuManuscriptTracker/1.1 (+https://github.com/Justfunterlaa/taomu-manuscript-tracker)"
 _UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
@@ -124,11 +123,14 @@ class ElsevierTrackAdapter(BasePortalAdapter):
     meta = AdapterMeta(
         id="elsevier_track",
         name="Elsevier 追踪链接",
-        category="免登录直查",
-        summary="粘贴投稿确认邮件中的 Track your submission 链接或 UUID，自动获取审稿人数与状态。",
+        publisher="Elsevier",
+        section="major",
+        badge_text="EL",
+        badge_color="#E86E1C",
+        summary="Pattern Recognition、Applied Energy、MedIA 等，粘贴邮件链接免登录直查审稿人数",
         default_url="https://track.authorhub.elsevier.com/",
         supports_interactive_login=False,
-        help_text="在 Elsevier 确认邮件中复制 track.authorhub.elsevier.com/?uuid=... 链接，一行一个，无需填写账号密码。",
+        help_text="直接粘贴 Elsevier 确认邮件里的 track.authorhub.elsevier.com/?uuid=... 链接，一行一个，无需账号密码。",
         fields=(
             AdapterField(
                 key="tracking_links",
@@ -195,7 +197,6 @@ def parse_openreview_notes(notes: list[dict[str, Any]]) -> list[ParsedManuscript
         number = n.get("number")
         mid = f"#{number}" if number else forum_id[:10]
 
-        # OpenReview exposes status inside venue (e.g., "ICLR 2026 Oral", "Submitted to NeurIPS 2026", "Withdrawn")
         raw_status = venue or venueid or "Under Review"
         journal = venueid.split("/")[0] if "/" in venueid else (venue or "OpenReview")
 
@@ -237,11 +238,14 @@ class OpenReviewAdapter(BasePortalAdapter):
     meta = AdapterMeta(
         id="openreview",
         name="OpenReview 会议",
-        category="免登录直查 / 会话",
-        summary="支持通过 OpenReview 个人 Profile ID 或论坛 ID 追踪 ICLR、NeurIPS、ICML 等顶会投稿。",
+        publisher="OpenReview",
+        section="conference",
+        badge_text="OR",
+        badge_color="#8C2D2D",
+        summary="ICLR、NeurIPS、ICML、CoRL 等顶会，支持 Profile ID 或 Forum ID 直查",
         default_url="https://openreview.net/group?id=OpenReview.net/Author",
         supports_interactive_login=True,
-        help_text="填写 OpenReview Author Profile ID（如 ~San_Zhang1）或多个 Forum ID（逗号或换行分隔），公开稿件免登录直查；双盲在审稿件也可点击「浏览器登录」后读取。",
+        help_text="填写 OpenReview Profile ID（如 ~San_Zhang1）或 Forum ID 即可免登录查公开稿件。",
         fields=(
             AdapterField(
                 key="author_profile_id",
@@ -346,12 +350,15 @@ class ArxivAdapter(BasePortalAdapter):
 
     meta = AdapterMeta(
         id="arxiv",
-        name="arXiv 预印本追踪",
-        category="免登录直查",
-        summary="输入 arXiv 编号列表，自动监测版本更新与会议/期刊录用备注变化。",
+        name="arXiv 预印本",
+        publisher="arXiv",
+        section="conference",
+        badge_text="aX",
+        badge_color="#B31B1B",
+        summary="监测预印本版本号更新以及会议、期刊录用备注变化",
         default_url="https://arxiv.org/",
         supports_interactive_login=False,
-        help_text="填写 arXiv 论文 ID，例如 2501.01234（可填多个，换行或逗号分隔），完全免登录查询。",
+        help_text="填写 arXiv 论文编号，例如 2501.01234，一行一个，完全免登录直查。",
         fields=(
             AdapterField(
                 key="arxiv_ids",

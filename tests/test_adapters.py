@@ -8,7 +8,11 @@ from taomu_tracker.adapters.public_apis import (
     parse_elsevier_payload,
     parse_openreview_notes,
 )
-from taomu_tracker.adapters.table_extractor import extract_manuscripts_from_html, looks_like_login_page
+from taomu_tracker.adapters.table_extractor import (
+    extract_manuscripts_from_html,
+    looks_like_challenge_page,
+    looks_like_login_page,
+)
 
 
 class TestAdapters(unittest.TestCase):
@@ -70,12 +74,33 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual(items[0].manuscript_id, "AAS-2026-091")
         self.assertEqual(items[0].submitted_date, "2026-11-08")
 
-    def test_login_page_detection(self):
+    def test_login_and_challenge_page_detection(self):
         self.assertTrue(
             looks_like_login_page('<form><input type="password" name="pw"></form>', "https://example.org/")
         )
+        self.assertTrue(
+            looks_like_login_page(
+                "<html></html>",
+                "https://www.ieee.org/profile/public/createwebaccount/showCreateAccount.html?autoSignin=Y",
+            )
+        )
+        self.assertTrue(
+            looks_like_login_page(
+                "<html></html>",
+                "https://idp-personal-authenticator.springernature.com/gateway",
+            )
+        )
+        self.assertTrue(
+            looks_like_challenge_page("<html><title>Just a moment...</title></html>", "https://mc.manuscriptcentral.com/tpami-cs", "Just a moment...")
+        )
+        self.assertTrue(
+            looks_like_challenge_page("<html><title>Access Denied</title></html>", "https://susy.mdpi.com/user/manuscripts/status", "Access Denied")
+        )
         self.assertFalse(
             looks_like_login_page("<table><tr><td>Under Review</td></tr></table>", "https://example.org/author")
+        )
+        self.assertFalse(
+            looks_like_challenge_page("<table><tr><td>Under Review</td></tr></table>", "https://example.org/author", "Author Center")
         )
 
     def test_elsevier_uuid_and_payload(self):

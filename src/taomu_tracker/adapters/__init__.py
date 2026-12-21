@@ -16,16 +16,16 @@ from .browser_portals import (
 from .public_apis import ArxivAdapter, ElsevierTrackAdapter, OpenReviewAdapter
 
 _ADAPTER_INSTANCES: list[BasePortalAdapter] = [
-    ScholarOneAdapter(),
     IEEEAuthorPortalAdapter(),
+    ScholarOneAdapter(),
     ElsevierTrackAdapter(),
-    EditorialManagerAdapter(),
     SpringerNatureAdapter(),
-    MDPIAdapter(),
     WileyAdapter(),
+    MDPIAdapter(),
     PaperPlazaAdapter(),
     OpenReviewAdapter(),
     ArxivAdapter(),
+    EditorialManagerAdapter(),
     GenericWebPortalAdapter(),
 ]
 

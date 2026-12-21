@@ -1,4 +1,4 @@
-"""Main desktop window with manuscript dashboard, portal manager, settings, and Windows system tray."""
+"""Main desktop window with manuscript dashboard, publisher card catalog, settings, and system tray."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -24,6 +25,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QStackedWidget,
     QSystemTrayIcon,
     QTableWidget,
@@ -33,8 +35,10 @@ from PyQt6.QtWidgets import (
 )
 
 from .. import APP_NAME_EN, APP_NAME_ZH, APP_VERSION
-from ..adapters import get_adapter
-from ..core.models import CheckResult, ManuscriptRecord, Stage, StatusChange
+from ..adapters import get_adapter, list_adapter_metas
+from ..adapters.base import AdapterMeta
+from ..core.browser import InteractiveLoginResult
+from ..core.models import CheckResult, ManuscriptRecord, PortalAccount, Stage, StatusChange
 from ..core.paths import asset_path, data_dir
 from ..core.scheduler import PollScheduler
 from ..core.storage import TrackerStore
@@ -55,8 +59,8 @@ class MainWindow(QMainWindow):
         self._displayed_records: list[ManuscriptRecord] = []
 
         self.setWindowTitle(f"{APP_NAME_ZH} - {APP_NAME_EN} v{APP_VERSION}")
-        self.resize(1160, 760)
-        self.setMinimumSize(940, 620)
+        self.resize(1180, 780)
+        self.setMinimumSize(960, 640)
 
         self._app_icon = self._load_icon()
         self.setWindowIcon(self._app_icon)
@@ -67,8 +71,7 @@ class MainWindow(QMainWindow):
         self._apply_theme()
         self.refresh_all_views()
 
-        # Optional delayed check after startup if enabled accounts exist
-        QTimer.singleShot(1500, self._startup_hint)
+        QTimer.singleShot(1200, self._startup_hint)
 
     def _load_icon(self) -> QIcon:
         ico = asset_path("taomu.ico")
@@ -93,7 +96,7 @@ class MainWindow(QMainWindow):
         # Left navigation rail
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(220)
+        sidebar.setFixedWidth(224)
         sb_layout = QVBoxLayout(sidebar)
         sb_layout.setContentsMargins(16, 20, 16, 16)
         sb_layout.setSpacing(8)
@@ -103,19 +106,26 @@ class MainWindow(QMainWindow):
         logo_lbl = QLabel()
         png_path = asset_path("taomu_256.png")
         if png_path.exists():
-            logo_lbl.setPixmap(QPixmap(str(png_path)).scaled(38, 38, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            logo_lbl.setPixmap(
+                QPixmap(str(png_path)).scaled(
+                    40,
+                    40,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
         brand_text = QVBoxLayout()
         brand_text.setSpacing(1)
         t_lbl = QLabel(APP_NAME_ZH)
         t_lbl.setObjectName("BrandTitle")
-        s_lbl = QLabel(f"Taomu Ecosystem v{APP_VERSION}")
+        s_lbl = QLabel(f"Taomu Research v{APP_VERSION}")
         s_lbl.setObjectName("BrandSubtitle")
         brand_text.addWidget(t_lbl)
         brand_text.addWidget(s_lbl)
         brand_row.addWidget(logo_lbl)
         brand_row.addLayout(brand_text, 1)
         sb_layout.addLayout(brand_row)
-        sb_layout.addSpacing(14)
+        sb_layout.addSpacing(16)
 
         self._nav_buttons: list[QPushButton] = []
         for idx, label in enumerate(("投稿看板", "平台与账号", "运行日志", "设置与备份")):
@@ -129,7 +139,7 @@ class MainWindow(QMainWindow):
         sb_layout.addStretch(1)
 
         self._sync_now_btn = QPushButton("立即查询全部")
-        self._sync_now_btn.setObjectName("PrimaryBtn")
+        self._sync_now_btn.setProperty("class", "AccentBtn")
         self._sync_now_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._sync_now_btn.clicked.connect(self._on_check_all)
         sb_layout.addWidget(self._sync_now_btn)
@@ -158,7 +168,6 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(24, 20, 24, 16)
         layout.setSpacing(14)
 
-        # Header row
         head = QHBoxLayout()
         title = QLabel("投稿看板")
         title.setProperty("class", "SectionHeading")
@@ -172,16 +181,15 @@ class MainWindow(QMainWindow):
         head.addWidget(export_btn)
         layout.addLayout(head)
 
-        # Stat cards row
         stats_row = QHBoxLayout()
         stats_row.setSpacing(12)
         self._stat_labels: dict[str, QLabel] = {}
         for key, label_text, accent in (
-            ("active", "在投进行中", "#245C4F"),
-            ("under_review", "外审中", "#2D7A6E"),
-            ("revision", "需修改 / 返修", "#C85A3A"),
+            ("active", "在投进行中", "#1E293B"),
+            ("under_review", "外审中", "#245C4F"),
+            ("revision", "需修改 / 返修", "#D96645"),
             ("accepted", "已接收", "#1F7A4C"),
-            ("unseen", "新状态变动", "#B44B2D"),
+            ("unseen", "新状态变动", "#B43737"),
         ):
             card = QFrame()
             card.setProperty("class", "StatCard")
@@ -199,7 +207,6 @@ class MainWindow(QMainWindow):
             self._stat_labels[key] = num
         layout.addLayout(stats_row)
 
-        # Filter chips & search bar
         filter_row = QHBoxLayout()
         filter_row.setSpacing(8)
         self._filter_buttons: dict[str, QPushButton] = {}
@@ -225,14 +232,12 @@ class MainWindow(QMainWindow):
         filter_row.addWidget(self._search_edit)
         layout.addLayout(filter_row)
 
-        # Manuscripts table
         self._ms_table = QTableWidget(0, 6)
         self._ms_table.setHorizontalHeaderLabels(["期刊 / 会议", "稿件号", "论文标题", "阶段", "原始状态", "更新日期"])
         self._ms_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._ms_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._ms_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._ms_table.verticalHeader().setVisible(False)
-        self._ms_table.setAlternatingRowColors(False)
         self._ms_table.setShowGrid(True)
         hdr = self._ms_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -245,7 +250,6 @@ class MainWindow(QMainWindow):
         self._ms_table.doubleClicked.connect(self._on_open_selected_manuscript)
         layout.addWidget(self._ms_table, 1)
 
-        # Bottom action bar
         foot = QHBoxLayout()
         hint = QLabel("双击任意一行查看完整状态时间线与原网页链接。")
         hint.setProperty("class", "MutedText")
@@ -264,63 +268,200 @@ class MainWindow(QMainWindow):
         return page
 
     def _build_accounts_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(24, 20, 24, 16)
-        layout.setSpacing(14)
+        """Clean two-section publisher hub: Connected Platform Cards + Grouped Publisher Catalog."""
+        outer = QWidget()
+        outer_layout = QVBoxLayout(outer)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
 
-        head = QHBoxLayout()
-        title = QLabel("平台与账号管理")
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        host = QWidget()
+        host.setObjectName("ScrollHost")
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(24, 20, 24, 24)
+        layout.setSpacing(12)
+
+        title = QLabel("平台与账号")
         title.setProperty("class", "SectionHeading")
-        head.addWidget(title)
-        head.addStretch(1)
-        add_btn = QPushButton("+ 添加投稿平台")
-        add_btn.setProperty("class", "PrimaryBtn")
-        add_btn.clicked.connect(self._on_add_account)
-        head.addWidget(add_btn)
-        layout.addLayout(head)
+        layout.addWidget(title)
 
-        tip = QLabel(
-            "支持 IEEE ScholarOne、IEEE Author Portal、Elsevier 追踪链接、Editorial Manager、Springer Nature、"
-            "MDPI、Wiley、PaperCept/IFAC、OpenReview、arXiv 及任意通用投稿网页。账号密码仅用本机 Windows DPAPI 加密保存。"
+        sub_tip = QLabel("账号与登录会话仅使用本机 DPAPI 加密保存，点击下方出版社卡片即可按向导快速连接。")
+        sub_tip.setWordWrap(True)
+        sub_tip.setProperty("class", "MutedText")
+        layout.addWidget(sub_tip)
+
+        # Section 1: Connected platforms container
+        conn_head = QLabel("已连接的平台")
+        conn_head.setProperty("class", "GroupHeading")
+        layout.addWidget(conn_head)
+
+        self._connected_container = QVBoxLayout()
+        self._connected_container.setSpacing(10)
+        layout.addLayout(self._connected_container)
+
+        # Section 2: Grouped Publisher Cards Catalog
+        section_titles = (
+            ("major", "主流出版社与期刊系统"),
+            ("conference", "顶会与预印本"),
+            ("other", "其他期刊与自定义网站"),
         )
-        tip.setWordWrap(True)
-        tip.setProperty("class", "MutedText")
-        layout.addWidget(tip)
+        all_metas = list_adapter_metas()
+        for sec_key, sec_title in section_titles:
+            metas = [m for m in all_metas if m.section == sec_key]
+            if not metas:
+                continue
+            sec_lbl = QLabel(sec_title)
+            sec_lbl.setProperty("class", "GroupHeading")
+            layout.addWidget(sec_lbl)
 
-        self._acct_table = QTableWidget(0, 5)
-        self._acct_table.setHorizontalHeaderLabels(["平台名称", "适配器类型", "同步状态", "上次成功", "说明 / 错误提示"])
-        self._acct_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self._acct_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self._acct_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self._acct_table.verticalHeader().setVisible(False)
-        hdr = self._acct_table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        self._acct_table.doubleClicked.connect(self._on_edit_selected_account)
-        layout.addWidget(self._acct_table, 1)
+            grid = QGridLayout()
+            grid.setSpacing(12)
+            cols = 2
+            for idx, meta in enumerate(metas):
+                card = self._create_publisher_card(meta)
+                grid.addWidget(card, idx // cols, idx % cols)
+            for c in range(cols):
+                grid.setColumnStretch(c, 1)
+            layout.addLayout(grid)
 
-        actions = QHBoxLayout()
-        check_one = QPushButton("立即查询所选平台")
-        check_one.setProperty("class", "PrimaryBtn")
-        check_one.clicked.connect(self._on_check_selected_account)
-        login_one = QPushButton("打开浏览器登录")
-        login_one.clicked.connect(self._on_login_selected_account)
-        edit_one = QPushButton("编辑配置")
-        edit_one.clicked.connect(self._on_edit_selected_account)
-        del_one = QPushButton("移除平台")
-        del_one.setProperty("class", "DangerBtn")
-        del_one.clicked.connect(self._on_delete_selected_account)
-        actions.addWidget(check_one)
-        actions.addWidget(login_one)
-        actions.addWidget(edit_one)
-        actions.addStretch(1)
-        actions.addWidget(del_one)
-        layout.addLayout(actions)
-        return page
+        layout.addStretch(1)
+        scroll.setWidget(host)
+        outer_layout.addWidget(scroll)
+        return outer
+
+    def _create_publisher_card(self, meta: AdapterMeta) -> QFrame:
+        card = QFrame()
+        card.setProperty("class", "PublisherCard")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(14, 12, 14, 12)
+        cl.setSpacing(8)
+
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        badge = QLabel(meta.badge_text)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setFixedSize(34, 34)
+        badge.setStyleSheet(
+            f"background-color: {meta.badge_color}; color: #FFFFFF; "
+            "border-radius: 8px; font-weight: 700; font-size: 12px;"
+        )
+        top.addWidget(badge)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(1)
+        name_lbl = QLabel(meta.name)
+        name_lbl.setStyleSheet("font-size: 14px; font-weight: 700;")
+        pub_lbl = QLabel(meta.publisher)
+        pub_lbl.setProperty("class", "MutedText")
+        pub_lbl.setStyleSheet("font-size: 11px;")
+        title_col.addWidget(name_lbl)
+        title_col.addWidget(pub_lbl)
+        top.addLayout(title_col, 1)
+
+        add_btn = QPushButton("连接")
+        add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_btn.setFixedHeight(30)
+        add_btn.clicked.connect(lambda _=False, aid=meta.id: self._on_add_account_for_adapter(aid))
+        top.addWidget(add_btn)
+        cl.addLayout(top)
+
+        desc = QLabel(meta.summary)
+        desc.setWordWrap(True)
+        desc.setProperty("class", "MutedText")
+        desc.setStyleSheet("font-size: 12px;")
+        cl.addWidget(desc)
+        cl.addStretch(1)
+        return card
+
+    def _create_connected_account_card(self, acct: PortalAccount) -> QFrame:
+        adapter = get_adapter(acct.adapter_id)
+        badge_text = adapter.meta.badge_text if adapter else "PT"
+        badge_color = adapter.meta.badge_color if adapter else "#475569"
+        adapter_name = adapter.meta.name if adapter else acct.adapter_id
+
+        card = QFrame()
+        card.setProperty("class", "AccountCard")
+        row = QHBoxLayout(card)
+        row.setContentsMargins(14, 12, 14, 12)
+        row.setSpacing(12)
+
+        badge = QLabel(badge_text)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setFixedSize(38, 38)
+        badge.setStyleSheet(
+            f"background-color: {badge_color}; color: #FFFFFF; "
+            "border-radius: 9px; font-weight: 700; font-size: 13px;"
+        )
+        row.addWidget(badge)
+
+        info = QVBoxLayout()
+        info.setSpacing(3)
+        head_line = QHBoxLayout()
+        head_line.setSpacing(8)
+        name_lbl = QLabel(acct.display_name)
+        name_lbl.setStyleSheet("font-size: 14px; font-weight: 700;")
+        type_lbl = QLabel(adapter_name)
+        type_lbl.setProperty("class", "MutedText")
+        type_lbl.setStyleSheet("font-size: 12px;")
+
+        status_map = {
+            "ok": ("同步正常", "#166534", "#DCFCE7"),
+            "needs_login": ("需要登录 / 验证", "#9A3412", "#FFEDD5"),
+            "error": ("同步未完成", "#991B1B", "#FEE2E2"),
+            "idle": ("待同步", "#475569", "#F1F5F9"),
+        }
+        st_text, st_fg, st_bg = status_map.get(acct.last_status, (acct.last_status, "#475569", "#F1F5F9"))
+        pill = QLabel(st_text)
+        pill.setStyleSheet(
+            f"background-color: {st_bg}; color: {st_fg}; padding: 2px 8px; "
+            "border-radius: 10px; font-size: 11px; font-weight: 600;"
+        )
+        head_line.addWidget(name_lbl)
+        if acct.display_name.strip().lower() != adapter_name.strip().lower():
+            head_line.addWidget(type_lbl)
+        head_line.addWidget(pill)
+        head_line.addStretch(1)
+        info.addLayout(head_line)
+
+        ok_ts = f"上次成功：{acct.last_ok_at[:16].replace('T', ' ')}" if acct.last_ok_at else "尚未同步"
+        detail_msg = acct.last_error if acct.last_error else (acct.portal_url or "")
+        detail_lbl = QLabel(f"{detail_msg}（{ok_ts}）" if detail_msg else ok_ts)
+        detail_lbl.setWordWrap(True)
+        detail_lbl.setMinimumWidth(180)
+        detail_lbl.setProperty("class", "MutedText")
+        detail_lbl.setStyleSheet("font-size: 12px;")
+        info.addWidget(detail_lbl)
+        row.addLayout(info, 1)
+
+        acts = QHBoxLayout()
+        acts.setSpacing(6)
+        btn_check = QPushButton("查询")
+        btn_check.setProperty("class", "PrimaryBtn")
+        btn_check.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_check.clicked.connect(lambda _=False, aid=acct.id: self._scheduler.check_account(aid))
+        acts.addWidget(btn_check)
+
+        if adapter is None or adapter.meta.supports_interactive_login:
+            btn_login = QPushButton("浏览器登录")
+            if acct.last_status == "needs_login":
+                btn_login.setProperty("class", "AccentBtn")
+            btn_login.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_login.clicked.connect(lambda _=False, a=acct: self._login_account(a))
+            acts.addWidget(btn_login)
+
+        btn_edit = QPushButton("编辑")
+        btn_edit.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_edit.clicked.connect(lambda _=False, a=acct: self._edit_account(a))
+        acts.addWidget(btn_edit)
+
+        btn_del = QPushButton("移除")
+        btn_del.setProperty("class", "DangerBtn")
+        btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_del.clicked.connect(lambda _=False, a=acct: self._delete_account(a))
+        acts.addWidget(btn_del)
+        row.addLayout(acts)
+        return card
 
     def _build_logs_page(self) -> QWidget:
         page = QWidget()
@@ -375,13 +516,13 @@ class MainWindow(QMainWindow):
         form.addRow("浏览器引擎：", self._browser_combo)
 
         self._theme_combo = QComboBox()
-        self._theme_combo.addItem("桃牧暖纸浅色", "light")
-        self._theme_combo.addItem("深炭护眼暗色", "dark")
+        self._theme_combo.addItem("桃牧雅白浅色", "light")
+        self._theme_combo.addItem("午夜靛蓝暗色", "dark")
         form.addRow("界面主题：", self._theme_combo)
 
         self._notify_cb = QCheckBox("稿件状态变化时发送 Windows 桌面通知")
         self._tray_cb = QCheckBox("点击窗口关闭按钮时最小化到系统托盘继续后台查询")
-        self._headless_cb = QCheckBox("定时查询时使用无头静默模式（遇到验证码再手动打开浏览器）")
+        self._headless_cb = QCheckBox("定时查询时使用无头静默模式（遇到人机验证时改点「浏览器登录」）")
         form.addRow("桌面通知：", self._notify_cb)
         form.addRow("后台常驻：", self._tray_cb)
         form.addRow("查询模式：", self._headless_cb)
@@ -392,7 +533,6 @@ class MainWindow(QMainWindow):
         form.addRow("", save_btn)
         layout.addWidget(card)
 
-        # Backup & Data Card
         bcard = QFrame()
         bcard.setProperty("class", "Card")
         bl = QVBoxLayout(bcard)
@@ -456,7 +596,7 @@ class MainWindow(QMainWindow):
 
     def _startup_hint(self) -> None:
         if not self._store.list_accounts():
-            self.statusBar().showMessage("欢迎使用桃牧投稿追踪：请先在「平台与账号」添加投稿系统，或点击左下角「手动添加稿件」。")
+            self.statusBar().showMessage("欢迎使用桃牧投稿追踪：请到「平台与账号」点击任意出版社卡片开始追踪。")
 
     def _apply_theme(self) -> None:
         theme = str(self._store.get_settings().get("theme", "light"))
@@ -488,7 +628,7 @@ class MainWindow(QMainWindow):
 
     def refresh_all_views(self) -> None:
         self._render_manuscript_table()
-        self._render_accounts_table()
+        self._render_connected_accounts()
         self._render_logs()
 
     def _render_manuscript_table(self) -> None:
@@ -522,7 +662,7 @@ class MainWindow(QMainWindow):
             prefix = "● " if m.unseen else ""
             j_item = QTableWidgetItem(prefix + m.journal)
             if m.unseen:
-                j_item.setForeground(QColor("#C85A3A"))
+                j_item.setForeground(QColor("#E06A4B"))
             id_item = QTableWidgetItem(m.manuscript_id or "—")
             title_item = QTableWidgetItem(m.title)
             stage_item = QTableWidgetItem(m.stage.label_zh)
@@ -535,33 +675,27 @@ class MainWindow(QMainWindow):
                 self._ms_table.setItem(row, col, item)
             self._ms_table.setRowHeight(row, 38)
 
-    def _render_accounts_table(self) -> None:
-        accounts = [a for a in self._store.list_accounts() if a.adapter_id != "manual"]
-        self._accounts_cache = accounts
-        self._acct_table.setRowCount(len(accounts))
-        status_labels = {
-            "idle": "待查询",
-            "ok": "正常",
-            "needs_login": "需要登录",
-            "error": "查询异常",
-        }
-        for row, a in enumerate(accounts):
-            adapter = get_adapter(a.adapter_id)
-            adapter_name = adapter.meta.name if adapter else a.adapter_id
-            st_item = QTableWidgetItem(status_labels.get(a.last_status, a.last_status))
-            if a.last_status == "ok":
-                st_item.setForeground(QColor("#1F7A4C"))
-            elif a.last_status in ("needs_login", "error"):
-                st_item.setForeground(QColor("#C85A3A"))
-            ok_ts = a.last_ok_at[:16].replace("T", " ") if a.last_ok_at else "尚未同步"
-            note = a.last_error or a.portal_url or "—"
+    def _render_connected_accounts(self) -> None:
+        while self._connected_container.count():
+            item = self._connected_container.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
 
-            self._acct_table.setItem(row, 0, QTableWidgetItem(a.display_name))
-            self._acct_table.setItem(row, 1, QTableWidgetItem(adapter_name))
-            self._acct_table.setItem(row, 2, st_item)
-            self._acct_table.setItem(row, 3, QTableWidgetItem(ok_ts))
-            self._acct_table.setItem(row, 4, QTableWidgetItem(note))
-            self._acct_table.setRowHeight(row, 36)
+        accounts = [a for a in self._store.list_accounts() if a.adapter_id != "manual"]
+        if not accounts:
+            empty = QFrame()
+            empty.setProperty("class", "Card")
+            el = QHBoxLayout(empty)
+            el.setContentsMargins(16, 14, 16, 14)
+            lbl = QLabel("尚未连接任何投稿平台。请直接点击下方出版社卡片完成连接。")
+            lbl.setProperty("class", "MutedText")
+            el.addWidget(lbl)
+            self._connected_container.addWidget(empty)
+            return
+
+        for acct in accounts:
+            self._connected_container.addWidget(self._create_connected_account_card(acct))
 
     def _render_logs(self) -> None:
         rows = self._store.list_logs(150)
@@ -645,64 +779,57 @@ class MainWindow(QMainWindow):
             pathlib.Path(path).write_text(md, encoding="utf-8")
             self.statusBar().showMessage(f"已导出至 {path}")
 
-    def _on_add_account(self) -> None:
-        dlg = PortalAccountDialog(self._scheduler, None, self)
+    def _on_add_account_for_adapter(self, adapter_id: str) -> None:
+        dlg = PortalAccountDialog(self._scheduler, adapter_id=adapter_id, parent=self)
         if dlg.exec() == dlg.DialogCode.Accepted:
             acct = self._store.upsert_account(**dlg.result_payload())
+            imported = 0
+            if dlg.captured_snapshots:
+                imported = self._scheduler.ingest_interactive_snapshots(acct.id, dlg.captured_snapshots)
             self.refresh_all_views()
-            self._scheduler.check_account(acct.id)
+            if imported > 0:
+                self.statusBar().showMessage(f"已从登录页面直接导入 {imported} 篇稿件。")
+            else:
+                self._scheduler.check_account(acct.id)
 
-    def _selected_account(self):
-        row = self._acct_table.currentRow()
-        if row < 0 or row >= len(getattr(self, "_accounts_cache", [])):
-            return None
-        return self._accounts_cache[row]
-
-    def _on_edit_selected_account(self) -> None:
-        acct = self._selected_account()
-        if acct is None:
-            return
-        dlg = PortalAccountDialog(self._scheduler, acct, self)
+    def _edit_account(self, acct: PortalAccount) -> None:
+        dlg = PortalAccountDialog(self._scheduler, account=acct, parent=self)
         if dlg.exec() == dlg.DialogCode.Accepted:
-            self._store.upsert_account(**dlg.result_payload())
+            updated = self._store.upsert_account(**dlg.result_payload())
+            if dlg.captured_snapshots:
+                self._scheduler.ingest_interactive_snapshots(updated.id, dlg.captured_snapshots)
             self.refresh_all_views()
 
-    def _on_check_selected_account(self) -> None:
-        acct = self._selected_account()
-        if acct is not None:
-            self._scheduler.check_account(acct.id)
-
-    def _on_login_selected_account(self) -> None:
-        acct = self._selected_account()
-        if acct is None:
-            return
+    def _login_account(self, acct: PortalAccount) -> None:
         adapter = get_adapter(acct.adapter_id)
         url = acct.portal_url or (adapter.meta.default_url if adapter else "")
-        self.statusBar().showMessage(f"正在为「{acct.display_name}」打开登录窗口，登录后关闭浏览器窗口即可自动同步...")
+        self.statusBar().showMessage(f"正在为「{acct.display_name}」打开登录窗口，进入稿件列表页后关闭浏览器即可同步...")
 
-        def _done(final_url: str, err: str) -> None:
+        def _done(result: InteractiveLoginResult, err: str) -> None:
             if err:
                 QMessageBox.warning(self, "无法打开浏览器", err)
                 return
-            if final_url and not acct.portal_url:
+            if result.final_url and not acct.portal_url:
                 self._store.upsert_account(
                     account_id=acct.id,
                     adapter_id=acct.adapter_id,
                     display_name=acct.display_name,
-                    portal_url=final_url,
+                    portal_url=result.final_url,
                     username=acct.username,
                     password=None,
                     config=acct.config,
                     enabled=acct.enabled,
                 )
-            self._scheduler.check_account(acct.id)
+            imported = self._scheduler.ingest_interactive_snapshots(acct.id, result.snapshots)
+            if imported > 0:
+                self.statusBar().showMessage(f"已从浏览器页面直接同步 {imported} 篇「{acct.display_name}」稿件。")
+                self.refresh_all_views()
+            else:
+                self._scheduler.check_account(acct.id)
 
         self._scheduler.launch_interactive_login(url, _done)
 
-    def _on_delete_selected_account(self) -> None:
-        acct = self._selected_account()
-        if acct is None:
-            return
+    def _delete_account(self, acct: PortalAccount) -> None:
         ans = QMessageBox.question(
             self,
             "确认移除平台",

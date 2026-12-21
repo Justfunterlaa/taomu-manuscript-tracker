@@ -1,4 +1,4 @@
-"""Background Qt worker threads and periodic scheduler for manuscript polling."""
+"""Background Qt worker threads and periodic scheduler for manuscript polling and login capture."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Callable
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
 
 from ..adapters import get_adapter
-from .browser import BrowserSessionManager
+from .browser import BrowserSessionManager, InteractiveLoginResult
 from .models import CheckResult, PortalAccount, StatusChange
 from .storage import TrackerStore
 
@@ -66,10 +66,11 @@ class _PollWorker(QThread):
             res.elapsed_ms = int((time.monotonic() - t0) * 1000)
             return res
         except Exception as exc:
+            first_line = str(exc).splitlines()[0][:180]
             return CheckResult(
                 account_id=account.id,
                 ok=False,
-                message=f"查询异常：{exc}",
+                message=f"同步未完成：{first_line}",
                 elapsed_ms=int((time.monotonic() - t0) * 1000),
             )
 
@@ -77,7 +78,7 @@ class _PollWorker(QThread):
 class _InteractiveLoginWorker(QThread):
     """Opens a visible Playwright browser window for user login without freezing Qt UI."""
 
-    finished_url = pyqtSignal(str, str)  # (final_url, error_message)
+    finished_session = pyqtSignal(object, str)  # (InteractiveLoginResult, error_message)
 
     def __init__(self, browser: BrowserSessionManager, start_url: str) -> None:
         super().__init__()
@@ -86,10 +87,10 @@ class _InteractiveLoginWorker(QThread):
 
     def run(self) -> None:
         try:
-            final_url = self._browser.open_interactive_login(self._start_url)
-            self.finished_url.emit(final_url, "")
+            res = self._browser.open_interactive_login(self._start_url)
+            self.finished_session.emit(res, "")
         except Exception as exc:
-            self.finished_url.emit("", str(exc))
+            self.finished_session.emit(InteractiveLoginResult(), str(exc))
 
 
 class PollScheduler(QObject):
@@ -142,15 +143,41 @@ class PollScheduler(QObject):
         self._worker.start()
         return True
 
+    def ingest_interactive_snapshots(self, account_id: str, snapshots: list[tuple[str, str]]) -> int:
+        """
+        Parse manuscripts passively captured during interactive login and persist them immediately.
+        Returns the number of manuscripts imported.
+        """
+        account = self._store.get_account(account_id)
+        if account is None or not snapshots:
+            return 0
+        adapter = get_adapter(account.adapter_id)
+        if adapter is None:
+            return 0
+        parsed = adapter.parse_captured_snapshots(account, snapshots)
+        if not parsed:
+            return 0
+        res = CheckResult(
+            account_id=account.id,
+            ok=True,
+            manuscripts=parsed,
+            message=f"已从登录浏览页面同步 {len(parsed)} 篇稿件",
+        )
+        changes = self._store.apply_check_result(res)
+        self.account_updated.emit(res, changes)
+        if changes:
+            self.status_changes_detected.emit(changes)
+        return len(parsed)
+
     def launch_interactive_login(
         self,
         start_url: str,
-        on_done: Callable[[str, str], None],
+        on_done: Callable[[InteractiveLoginResult, str], None],
     ) -> bool:
         if self._login_worker is not None and self._login_worker.isRunning():
             return False
         self._login_worker = _InteractiveLoginWorker(self._browser, start_url)
-        self._login_worker.finished_url.connect(on_done)
+        self._login_worker.finished_session.connect(on_done)
         self._login_worker.start()
         return True
 

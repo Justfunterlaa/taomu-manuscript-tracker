@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/taomu_logo.svg" width="88" height="88" alt="桃牧投稿追踪图标">
+  <img src="assets/taomu_256.png" width="92" height="92" alt="桃牧投稿追踪图标">
 </p>
 
 <h1 align="center">桃牧投稿追踪 / Taomu Manuscript Tracker</h1>

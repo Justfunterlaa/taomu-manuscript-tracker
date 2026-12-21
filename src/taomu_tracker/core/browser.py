@@ -1,16 +1,26 @@
-"""Playwright persistent browser session manager using system Edge/Chrome or Playwright Chromium."""
+"""Playwright persistent browser session manager with redirect stabilization and interactive capture."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 import pathlib
 import threading
-from contextlib import contextmanager
+import time
 from typing import Iterator
 
 from playwright.sync_api import BrowserContext, Page, sync_playwright
 
-# Playwright uses an exclusive profile lock on user_data_dir; serialize access cleanly.
+# Playwright locks user_data_dir per profile; serialize browser operations cleanly.
 _BROWSER_LOCK = threading.RLock()
+
+
+@dataclass
+class InteractiveLoginResult:
+    """Captured URL and passive page snapshots from a user's visible browser login session."""
+
+    final_url: str = ""
+    snapshots: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _channel_candidates(preferred: str) -> list[str | None]:
@@ -21,8 +31,79 @@ def _channel_candidates(preferred: str) -> list[str | None]:
         return ["chrome", "msedge", None]
     if pref == "chromium":
         return [None, "msedge", "chrome"]
-    # Auto prefers pre-installed Windows Edge, then Chrome, then bundled Playwright Chromium.
     return ["msedge", "chrome", None]
+
+
+def wait_for_stable_page(page: Page, *, max_wait_s: float = 18.0) -> tuple[str, str, str]:
+    """
+    Wait until SSO/JS redirects settle and return (final_url, page_title, html_content).
+    Safely retries transient Playwright 'navigating' or 'Execution context was destroyed' errors.
+    """
+    deadline = time.monotonic() + max_wait_s
+    last_url = ""
+    stable_ticks = 0
+    last_html = ""
+    last_title = ""
+
+    while time.monotonic() < deadline:
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=3000)
+        except Exception:
+            pass
+
+        try:
+            cur_url = page.url or ""
+            title = page.title() or ""
+            html = page.content() or ""
+            last_html = html
+            last_title = title
+            if cur_url and cur_url == last_url and len(html) > 200:
+                stable_ticks += 1
+                if stable_ticks >= 2:
+                    # One brief settle wait for SPA tables/cards to finish hydrating.
+                    try:
+                        page.wait_for_load_state("networkidle", timeout=3500)
+                        cur_url = page.url or cur_url
+                        title = page.title() or title
+                        html = page.content() or html
+                    except Exception:
+                        pass
+                    return cur_url, title, html
+            else:
+                stable_ticks = 0
+                last_url = cur_url
+        except Exception:
+            # Page is mid-navigation or context was replaced during redirect; retry cleanly.
+            stable_ticks = 0
+
+        try:
+            page.wait_for_timeout(600)
+        except Exception:
+            break
+
+    try:
+        return page.url or last_url, page.title() or last_title, page.content() or last_html
+    except Exception:
+        return last_url, last_title, last_html
+
+
+def collect_frame_snapshots(page: Page) -> list[tuple[str, str]]:
+    """Safely collect (url, html) pairs across main page and accessible frames."""
+    docs: list[tuple[str, str]] = []
+    for frame in page.frames:
+        for _ in range(3):
+            try:
+                html = frame.content()
+                url = frame.url or page.url or ""
+                if html and len(html) > 100:
+                    docs.append((url, html))
+                break
+            except Exception:
+                try:
+                    page.wait_for_timeout(350)
+                except Exception:
+                    break
+    return docs
 
 
 class BrowserSessionManager:
@@ -45,7 +126,6 @@ class BrowserSessionManager:
             last_error: Exception | None = None
             try:
                 args = [
-                    "--disable-blink-features=AutomationControlled",
                     "--no-first-run",
                     "--no-default-browser-check",
                 ]
@@ -82,12 +162,15 @@ class BrowserSessionManager:
                 except Exception:
                     pass
 
-    def open_interactive_login(self, start_url: str) -> str:
+    def open_interactive_login(self, start_url: str) -> InteractiveLoginResult:
         """
-        Launch a visible browser window so the user can sign in, pass CAPTCHA or 2FA,
-        and navigate to their author manuscript list. Returns the final URL before closing.
+        Launch a visible browser window so the user can sign in, pass any verification,
+        and open their author manuscript list. Passively snapshots visited pages so closing
+        the window immediately syncs the manuscripts the user just viewed.
         """
         final_url = start_url
+        snapshots_by_url: dict[str, str] = {}
+
         with self.open_context(headless=False) as ctx:
             page: Page = ctx.pages[0] if ctx.pages else ctx.new_page()
             if start_url:
@@ -96,29 +179,34 @@ class BrowserSessionManager:
                 except Exception:
                     pass
 
-            # Track the latest non-blank URL visited while the user signs in.
-            def _remember(p: Page) -> None:
+            def _capture_page(p: Page) -> None:
                 nonlocal final_url
                 try:
                     u = p.url
-                    if u and u.startswith(("http://", "https://")):
-                        final_url = u
+                    if not u or not u.startswith(("http://", "https://")):
+                        return
+                    final_url = u
+                    html = p.content()
+                    if html and len(html) > 300:
+                        snapshots_by_url[u] = html
+                        if len(snapshots_by_url) > 12:
+                            oldest = next(iter(snapshots_by_url))
+                            snapshots_by_url.pop(oldest, None)
                 except Exception:
                     pass
 
-            page.on("framenavigated", lambda _: _remember(page))
-
-            def _on_new_page(new_p: Page) -> None:
-                new_p.on("framenavigated", lambda _: _remember(new_p))
-
-            ctx.on("page", _on_new_page)
-
-            # Wait until all visible pages are closed by the user (max 15 minutes).
+            tick = 0
             while ctx.pages:
-                for p in list(ctx.pages):
-                    _remember(p)
+                tick += 1
+                if tick % 3 == 0:
+                    for p in list(ctx.pages):
+                        _capture_page(p)
                 try:
-                    ctx.pages[0].wait_for_timeout(400)
+                    ctx.pages[0].wait_for_timeout(450)
                 except Exception:
                     break
-        return final_url
+
+        return InteractiveLoginResult(
+            final_url=final_url,
+            snapshots=list(snapshots_by_url.items()),
+        )

@@ -7,13 +7,12 @@ testable offline without a browser, and free of third-party scraping dependencie
 
 from __future__ import annotations
 
-import re
 from html.parser import HTMLParser
+import re
 from urllib.parse import urljoin, urlparse
 
-from ..core.models import ParsedManuscript
+from ..core.models import ParsedManuscript, Stage
 from ..core.normalize import classify_stage, clean_text, normalize_date
-from ..core.models import Stage
 
 _HEADER_PATTERNS: dict[str, tuple[str, ...]] = {
     "manuscript_id": (
@@ -70,7 +69,29 @@ _COMPILED_HEADERS: dict[str, list[re.Pattern[str]]] = {
 }
 
 _LOGIN_HINTS = re.compile(
-    r"(sign\s+in|log\s*in|forgot\s+password|user\s*id|orcid\s+sign\s+in|登录|忘记密码)",
+    r"(sign\s+in|log\s*in|forgot\s+password|user\s*id|orcid\s+sign\s+in|create\s+account|登录|忘记密码)",
+    re.IGNORECASE,
+)
+
+_SSO_HOST_HINTS = (
+    "ieee.org/profile",
+    "scienceconnect.io",
+    "idp.springernature.com",
+    "idp-personal-authenticator.springernature.com",
+    "auth.mdpi.com",
+    "orcid.org/signin",
+    "orcid.org/oauth",
+    "login.elsevier.com",
+    "id.elsevier.com",
+)
+
+_CHALLENGE_TITLE_RE = re.compile(
+    r"(just\s+a\s+moment|请稍候|attention\s+required|access\s+denied|verify\s+you\s+are\s+human|checking\s+your\s+browser|security\s+check)",
+    re.IGNORECASE,
+)
+
+_CHALLENGE_HTML_RE = re.compile(
+    r"(__cf_chl_|cf-browser-verification|turnstile|g-recaptcha|hcaptcha|px-captcha|aws-waf)",
     re.IGNORECASE,
 )
 
@@ -152,15 +173,34 @@ class _TableParser(HTMLParser):
             self._cell_parts.append(data)
 
 
-def looks_like_login_page(html: str, url: str = "") -> bool:
-    """Heuristically detect whether the current page is a login gate rather than a dashboard."""
+def looks_like_challenge_page(html: str, url: str = "", title: str = "") -> bool:
+    """Detect Cloudflare, Akamai Access Denied, or human verification gates."""
+    if title and _CHALLENGE_TITLE_RE.search(title):
+        return True
+    if "__cf_chl_" in (url or ""):
+        return True
+    if html and len(html) < 40_000:
+        if _CHALLENGE_HTML_RE.search(html):
+            return True
+        if re.search(r"<title[^>]*>[^<]*(just a moment|请稍候|access denied|attention required)", html, re.IGNORECASE):
+            return True
+    return False
+
+
+def looks_like_login_page(html: str, url: str = "", title: str = "") -> bool:
+    """Heuristically detect whether the current page is an SSO/login gate rather than a dashboard."""
+    lower_url = (url or "").lower()
+    if any(hint in lower_url for hint in _SSO_HOST_HINTS):
+        return True
     if not html:
         return False
-    lower_url = url.lower()
     has_password_input = bool(re.search(r'<input[^>]+type=["\']?password["\']?', html, re.IGNORECASE))
     if has_password_input:
         return True
-    if any(tok in lower_url for tok in ("/login", "/signin", "sign-in", "auth.", "oauth", "sso")):
+    if title and re.search(r"(log\s*in|sign\s*in|connect|登录)", title, re.IGNORECASE):
+        if _LOGIN_HINTS.search(html):
+            return True
+    if any(tok in lower_url for tok in ("/login", "/signin", "sign-in", "autosignin", "oauth", "sso")):
         if _LOGIN_HINTS.search(html):
             return True
     return False
@@ -182,7 +222,6 @@ def _derive_journal_name(page_title: str, base_url: str, fallback: str) -> str:
         return clean_text(fallback)
     title = clean_text(page_title)
     if title:
-        # Remove generic portal suffixes
         cleaned = re.sub(
             r"\s*[-|:]\s*(ScholarOne Manuscripts|Editorial Manager|Author Center|Author Dashboard|Submissions).*$",
             "",
@@ -214,7 +253,6 @@ def extract_manuscripts_from_html(
         if len(table) < 2:
             continue
 
-        # Locate header row among the first two rows.
         header_idx = -1
         col_map: dict[str, int] = {}
         for idx in range(min(2, len(table))):
@@ -238,8 +276,11 @@ def extract_manuscripts_from_html(
                 mid_text = _cell(row, col_map.get("manuscript_id"))
                 if not status_text or (not title_text and not mid_text):
                     continue
-                # Skip placeholder empty-state rows such as "No manuscripts found"
-                if re.search(r"no\s+(manuscripts?|submissions?|records?)\s+found|暂无|没有记录", title_text + " " + status_text, re.IGNORECASE):
+                if re.search(
+                    r"no\s+(manuscripts?|submissions?|records?)\s+found|暂无|没有记录",
+                    title_text + " " + status_text,
+                    re.IGNORECASE,
+                ):
                     continue
                 journal_text = _cell(row, col_map.get("journal")) or journal_fallback
                 sub_date = normalize_date(_cell(row, col_map.get("submitted_date")))
@@ -264,7 +305,7 @@ def extract_manuscripts_from_html(
                 )
             continue
 
-        # Fallback: headerless manuscript table (scan cells for status + title/ID signatures).
+        # Fallback: headerless manuscript table
         for row in table:
             if len(row) < 3:
                 continue

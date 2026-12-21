@@ -1,4 +1,4 @@
-"""Modal dialogs for configuring portals, adding manual manuscripts, and viewing status timelines."""
+"""Modal dialogs for publisher setup with presets, manual manuscripts, and status timelines."""
 
 from __future__ import annotations
 
@@ -23,151 +23,202 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ..adapters import get_adapter, list_adapter_metas
+from ..adapters import get_adapter
+from ..core.browser import InteractiveLoginResult
 from ..core.models import ManuscriptRecord, PortalAccount, StatusEvent
 from ..core.scheduler import PollScheduler
 
 
 class PortalAccountDialog(QDialog):
-    """Dialog to add or edit an academic submission portal connection."""
+    """Tailored publisher setup dialog with verified journal presets and interactive login capture."""
 
     def __init__(
         self,
         scheduler: PollScheduler,
+        *,
+        adapter_id: str | None = None,
         account: PortalAccount | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._scheduler = scheduler
         self._editing = account
+        self._adapter_id = account.adapter_id if account else (adapter_id or "ieee_portal")
+        self._adapter = get_adapter(self._adapter_id)
         self._field_widgets: dict[str, QWidget] = {}
+        self.captured_snapshots: list[tuple[str, str]] = []
 
-        self.setWindowTitle("编辑投稿平台" if account else "添加投稿平台")
-        self.setMinimumWidth(540)
+        assert self._adapter is not None
+        meta = self._adapter.meta
+
+        self.setWindowTitle(f"编辑 {meta.name}" if account else f"连接 {meta.name}")
+        self.setMinimumWidth(560)
 
         root = QVBoxLayout(self)
-        root.setSpacing(12)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(14)
 
-        top_form = QFormLayout()
-        top_form.setSpacing(10)
+        # Branded publisher header
+        header = QFrame()
+        header.setProperty("class", "Card")
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(14, 12, 14, 12)
+        hl.setSpacing(12)
 
-        self._adapter_combo = QComboBox()
-        for meta in list_adapter_metas():
-            self._adapter_combo.addItem(f"[{meta.category}] {meta.name}", meta.id)
-        if account:
-            idx = self._adapter_combo.findData(account.adapter_id)
-            if idx >= 0:
-                self._adapter_combo.setCurrentIndex(idx)
-            self._adapter_combo.setEnabled(False)
-        top_form.addRow("平台类型：", self._adapter_combo)
-
-        self._name_edit = QLineEdit(account.display_name if account else "")
-        self._name_edit.setPlaceholderText("例如：IEEE TPAMI / Elsevier Applied Energy / ICLR 2027")
-        top_form.addRow("显示名称：", self._name_edit)
-        root.addLayout(top_form)
-
-        self._help_label = QLabel()
-        self._help_label.setWordWrap(True)
-        self._help_label.setProperty("class", "MutedText")
-        self._help_label.setStyleSheet(
-            "background-color: rgba(200, 90, 58, 0.08); padding: 10px 12px; border-radius: 8px;"
+        badge = QLabel(meta.badge_text)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setFixedSize(40, 40)
+        badge.setStyleSheet(
+            f"background-color: {meta.badge_color}; color: #FFFFFF; "
+            "border-radius: 10px; font-weight: 700; font-size: 14px;"
         )
-        root.addWidget(self._help_label)
+        hl.addWidget(badge)
 
-        self._dynamic_container = QWidget()
-        self._dynamic_layout = QFormLayout(self._dynamic_container)
-        self._dynamic_layout.setContentsMargins(0, 0, 0, 0)
-        self._dynamic_layout.setSpacing(10)
-        root.addWidget(self._dynamic_container)
+        htext = QVBoxLayout()
+        htext.setSpacing(2)
+        htitle = QLabel(meta.name)
+        htitle.setStyleSheet("font-size: 15px; font-weight: 700;")
+        hsub = QLabel(meta.summary)
+        hsub.setWordWrap(True)
+        hsub.setProperty("class", "MutedText")
+        htext.addWidget(htitle)
+        htext.addWidget(hsub)
+        hl.addLayout(htext, 1)
+        root.addWidget(header)
 
-        # Interactive login bar for session-based portals
-        self._login_bar = QHBoxLayout()
-        self._login_btn = QPushButton("打开浏览器登录并记录网址")
-        self._login_btn.clicked.connect(self._on_interactive_login)
-        self._login_status = QLabel("")
-        self._login_status.setProperty("class", "MutedText")
-        self._login_bar.addWidget(self._login_btn)
-        self._login_bar.addWidget(self._login_status, 1)
-        root.addLayout(self._login_bar)
+        # Clear guidance box
+        help_lbl = QLabel(meta.help_text or meta.summary)
+        help_lbl.setWordWrap(True)
+        help_lbl.setStyleSheet(
+            "background-color: rgba(30, 41, 59, 0.06); padding: 10px 12px; border-radius: 8px;"
+        )
+        root.addWidget(help_lbl)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        # Optional verified journal preset selector
+        self._preset_combo: QComboBox | None = None
+        if meta.presets and not account:
+            self._preset_combo = QComboBox()
+            for preset in meta.presets:
+                self._preset_combo.addItem(preset.label, preset)
+            self._preset_combo.currentIndexChanged.connect(self._on_preset_changed)
+            form.addRow("常用期刊快捷选择：", self._preset_combo)
+
+        self._name_edit = QLineEdit(account.display_name if account else meta.name)
+        self._name_edit.setPlaceholderText(f"例如：{meta.name}")
+        form.addRow("显示名称：", self._name_edit)
+
+        for f in meta.fields:
+            initial = ""
+            if account:
+                if f.key == "portal_url":
+                    initial = account.portal_url
+                elif f.key == "username":
+                    initial = account.username
+                elif f.key == "password":
+                    initial = ""
+                else:
+                    initial = str(account.config.get(f.key, ""))
+            elif f.key == "portal_url" and meta.default_url:
+                initial = meta.default_url
+
+            if f.multiline:
+                w: QWidget = QPlainTextEdit()
+                w.setPlainText(initial)
+                w.setPlaceholderText(f.placeholder)
+                w.setFixedHeight(96)
+            else:
+                le = QLineEdit()
+                le.setText(initial)
+                if f.secret:
+                    le.setEchoMode(QLineEdit.EchoMode.Password)
+                    le.setPlaceholderText(
+                        "留空则保持原密码不变" if account else (f.placeholder or "本机 DPAPI 加密保存")
+                    )
+                else:
+                    le.setPlaceholderText(f.placeholder)
+                w = le
+
+            self._field_widgets[f.key] = w
+            form.addRow(f.label + "：", w)
+
+        root.addLayout(form)
+
+        # Interactive login row
+        if meta.supports_interactive_login:
+            login_box = QFrame()
+            login_box.setProperty("class", "Card")
+            lb_layout = QHBoxLayout(login_box)
+            lb_layout.setContentsMargins(12, 10, 12, 10)
+            lb_layout.setSpacing(10)
+            self._login_btn = QPushButton("打开浏览器登录（推荐）")
+            self._login_btn.setProperty("class", "AccentBtn")
+            self._login_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._login_btn.clicked.connect(self._on_interactive_login)
+            self._login_status = QLabel("登录后切到稿件列表页再关闭浏览器，将自动记录会话并导入稿件。")
+            self._login_status.setWordWrap(True)
+            self._login_status.setProperty("class", "MutedText")
+            lb_layout.addWidget(self._login_btn)
+            lb_layout.addWidget(self._login_status, 1)
+            root.addWidget(login_box)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存配置")
+        save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
+        save_btn.setText("保存并同步")
+        save_btn.setProperty("class", "PrimaryBtn")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         buttons.accepted.connect(self._on_accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
-        self._adapter_combo.currentIndexChanged.connect(self._rebuild_fields)
-        self._rebuild_fields()
+        if self._preset_combo is not None:
+            self._on_preset_changed(0)
 
-    def _rebuild_fields(self) -> None:
-        while self._dynamic_layout.rowCount() > 0:
-            self._dynamic_layout.removeRow(0)
-        self._field_widgets.clear()
-
-        adapter_id = self._adapter_combo.currentData()
-        adapter = get_adapter(adapter_id)
-        if adapter is None:
+    def _on_preset_changed(self, _index: int) -> None:
+        if self._preset_combo is None:
             return
-        meta = adapter.meta
-        self._help_label.setText(meta.help_text or meta.summary)
-        self._login_btn.setVisible(meta.supports_interactive_login)
-        self._login_status.setVisible(meta.supports_interactive_login)
-
-        if not self._editing and not self._name_edit.text().strip():
-            self._name_edit.setPlaceholderText(f"例如：{meta.name}")
-
-        for f in meta.fields:
-            initial = ""
-            if self._editing:
-                if f.key == "portal_url":
-                    initial = self._editing.portal_url
-                elif f.key == "username":
-                    initial = self._editing.username
-                elif f.key == "password":
-                    initial = ""
-                else:
-                    initial = str(self._editing.config.get(f.key, ""))
-            elif f.key == "portal_url" and meta.default_url:
-                initial = meta.default_url
-
-            if f.multiline:
-                w = QPlainTextEdit()
-                w.setPlainText(initial)
-                w.setPlaceholderText(f.placeholder)
-                w.setFixedHeight(96)
-            else:
-                w = QLineEdit()
-                w.setText(initial)
-                if f.secret:
-                    w.setEchoMode(QLineEdit.EchoMode.Password)
-                    w.setPlaceholderText("留空则保持原密码不变" if self._editing else (f.placeholder or "本机 DPAPI 加密保存"))
-                else:
-                    w.setPlaceholderText(f.placeholder)
-
-            self._field_widgets[f.key] = w
-            self._dynamic_layout.addRow(f.label + "：", w)
+        preset = self._preset_combo.currentData()
+        if preset is None:
+            return
+        url_widget = self._field_widgets.get("portal_url")
+        if preset.url and isinstance(url_widget, QLineEdit):
+            url_widget.setText(preset.url)
+        if preset.display_name:
+            self._name_edit.setText(preset.display_name)
 
     def _on_interactive_login(self) -> None:
-        adapter = get_adapter(self._adapter_combo.currentData())
+        assert self._adapter is not None
         url_widget = self._field_widgets.get("portal_url")
-        start_url = ""
-        if isinstance(url_widget, QLineEdit):
-            start_url = url_widget.text().strip()
-        if not start_url and adapter:
-            start_url = adapter.meta.default_url
+        start_url = url_widget.text().strip() if isinstance(url_widget, QLineEdit) else ""
+        if not start_url:
+            start_url = self._adapter.meta.default_url
+        if not start_url:
+            QMessageBox.information(
+                self,
+                "请先填写网址",
+                "该系统需要具体期刊网址才能打开登录页。请先从上方选择期刊预设，或粘贴该期刊的投稿网址。",
+            )
+            return
 
         self._login_btn.setEnabled(False)
-        self._login_status.setText("请在弹出的浏览器窗口中登录并打开稿件列表页，完成后关闭浏览器窗口。")
+        self._login_status.setText("浏览器已打开：请完成登录并打开你的稿件列表页，看到稿件后直接关闭浏览器窗口即可。")
 
-        def _done(final_url: str, err: str) -> None:
+        def _done(result: InteractiveLoginResult, err: str) -> None:
             self._login_btn.setEnabled(True)
             if err:
                 self._login_status.setText("启动浏览器失败：" + err)
                 return
-            if final_url and isinstance(url_widget, QLineEdit):
-                url_widget.setText(final_url)
-            self._login_status.setText("登录会话已保存，点击「保存配置」即可开始追踪。")
+            self.captured_snapshots = list(result.snapshots)
+            if result.final_url and isinstance(url_widget, QLineEdit) and not url_widget.text().strip():
+                url_widget.setText(result.final_url)
+            if self.captured_snapshots:
+                self._login_status.setText(
+                    f"已捕获登录会话与 {len(self.captured_snapshots)} 个浏览页面，点击「保存并同步」即可导入稿件。"
+                )
+            else:
+                self._login_status.setText("登录会话已保存，点击「保存并同步」即可开始查询。")
 
         started = self._scheduler.launch_interactive_login(start_url, _done)
         if not started:
@@ -175,10 +226,8 @@ class PortalAccountDialog(QDialog):
             self._login_status.setText("已有浏览器登录窗口正在运行，请先关闭它。")
 
     def _on_accept(self) -> None:
-        adapter = get_adapter(self._adapter_combo.currentData())
-        if adapter is None:
-            return
-        for f in adapter.meta.fields:
+        assert self._adapter is not None
+        for f in self._adapter.meta.fields:
             if not f.required:
                 continue
             val = self._read_field(f.key)
@@ -196,23 +245,21 @@ class PortalAccountDialog(QDialog):
         return ""
 
     def result_payload(self) -> dict[str, Any]:
-        adapter_id = str(self._adapter_combo.currentData())
-        adapter = get_adapter(adapter_id)
-        name = self._name_edit.text().strip() or (adapter.meta.name if adapter else adapter_id)
+        assert self._adapter is not None
+        name = self._name_edit.text().strip() or self._adapter.meta.name
         portal_url = self._read_field("portal_url")
         username = self._read_field("username")
         raw_password = self._read_field("password")
         password: str | None = raw_password if raw_password else (None if self._editing else "")
 
         config: dict[str, Any] = {}
-        if adapter:
-            for f in adapter.meta.fields:
-                if f.key not in ("portal_url", "username", "password"):
-                    config[f.key] = self._read_field(f.key)
+        for f in self._adapter.meta.fields:
+            if f.key not in ("portal_url", "username", "password"):
+                config[f.key] = self._read_field(f.key)
 
         return {
             "account_id": self._editing.id if self._editing else None,
-            "adapter_id": adapter_id,
+            "adapter_id": self._adapter_id,
             "display_name": name,
             "portal_url": portal_url,
             "username": username,
