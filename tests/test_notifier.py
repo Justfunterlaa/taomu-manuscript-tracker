@@ -47,6 +47,8 @@ class TestEmailNotifier(unittest.TestCase):
             title="Multi-Robot Task Planning",
             raw_status="Under Review",
             stage=Stage.UNDER_REVIEW,
+            submitted_date="2026-12-15",
+            detail_url="https://ieee.submission.researchexchange.com/submission/dashboard",
         )
         msg = build_change_email(
             [StatusChange(manuscript=rec, old_status="With Editor", new_status="Under Review")],
@@ -59,6 +61,9 @@ class TestEmailNotifier(unittest.TestCase):
         plain = msg.get_body(preferencelist=("plain",)).get_content()
         html = msg.get_body(preferencelist=("html",)).get_content()
         self.assertIn("TNNLS-2026-P-53338", plain)
+        self.assertIn("初次投稿时间", plain)
+        self.assertIn("状态更新时间", plain)
+        self.assertIn("打开投稿系统查看详情", html)
         self.assertIn("外审中 (Under Review)", html)
 
     def test_encrypted_email_password_persistence(self):

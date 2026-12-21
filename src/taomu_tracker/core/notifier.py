@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 
 from .. import APP_NAME_ZH, APP_VERSION
-from .models import StatusChange
+from .models import StatusChange, StatusEvent
 
 if TYPE_CHECKING:
     from .storage import TrackerStore
@@ -167,9 +167,26 @@ def abbreviate_journal(journal: str, manuscript_id: str = "") -> str:
     return name[:22].rstrip() + "…"
 
 
-def render_change_email_parts(changes: list[StatusChange]) -> tuple[str, str, str]:
-    """Build compact subject, plain text, and HTML body with WeChat/mobile-friendly preheader."""
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+def _days_since(date_str: str, now_dt: datetime) -> int | None:
+    """Compute elapsed days from a YYYY-MM-DD submission date to now_dt."""
+    if not date_str or len(date_str) < 10:
+        return None
+    try:
+        sub_d = datetime.strptime(date_str[:10], "%Y-%m-%d").date()
+        diff = (now_dt.date() - sub_d).days
+        return diff if diff >= 0 else None
+    except ValueError:
+        return None
+
+
+def render_change_email_parts(
+    changes: list[StatusChange],
+    histories: dict[str, list[StatusEvent]] | None = None,
+) -> tuple[str, str, str]:
+    """Build compact subject, plain text, and structured HTML email with full manuscript metadata."""
+    now_dt = datetime.now()
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M")
+    histories = histories or {}
     first = changes[0].manuscript
     first_short = abbreviate_journal(first.journal, first.manuscript_id)
 
@@ -181,8 +198,9 @@ def render_change_email_parts(changes: list[StatusChange]) -> tuple[str, str, st
             subject = f"{first_short}：{ch0.old_status} → {ch0.new_status}"
         else:
             subject = f"{first_short}：{ch0.new_status}"
-        id_piece = f"{first.manuscript_id}｜" if first.manuscript_id else ""
-        preheader = f"{id_piece}{first.stage.label_zh}｜{first.title}"
+        days0 = _days_since(first.submitted_date, now_dt)
+        bits = [b for b in (first.manuscript_id, f"已投 {days0} 天" if days0 is not None else "", first.title) if b]
+        preheader = "｜".join(bits)
     else:
         shorts = []
         for ch in changes:
@@ -197,50 +215,126 @@ def render_change_email_parts(changes: list[StatusChange]) -> tuple[str, str, st
         )
 
     plain_lines = [preheader, ""]
-    html_rows: list[str] = []
+    html_cards: list[str] = []
+
     for ch in changes:
         m = ch.manuscript
         short_j = abbreviate_journal(m.journal, m.manuscript_id)
         stage_txt = m.stage.label_bilingual
-        mid_txt = f" [{m.manuscript_id}]" if m.manuscript_id else ""
+        sub_date = m.submitted_date or (m.first_seen_at[:10] if m.first_seen_at else "未记录")
+        elapsed = _days_since(sub_date, now_dt)
+        sub_display = f"{sub_date}（已历时 {elapsed} 天）" if elapsed is not None else sub_date
+        review_summary = str((m.extra or {}).get("review_summary", "")).strip()
+
         if ch.is_new:
-            transition_plain = f"新收录：{ch.new_status} ({stage_txt})"
-            transition_html = (
-                f"<span style='color:#166534;font-weight:600;'>新收录</span>："
-                f"<strong>{escape(ch.new_status)}</strong>"
+            trans_plain = f"新收录：{ch.new_status} ({stage_txt})"
+            trans_html = (
+                f"<span style='color:#166534;font-weight:700;'>新收录</span>"
+                f"&nbsp;&nbsp;<strong style='color:#1E293B;font-size:15px;'>{escape(ch.new_status)}</strong>"
             )
         else:
-            transition_plain = f"{ch.old_status} -> {ch.new_status} ({stage_txt})"
-            transition_html = (
-                f"<span style='color:#6B7280;'>{escape(ch.old_status)}</span>"
-                f" &rarr; "
-                f"<strong style='color:#C85A3A;'>{escape(ch.new_status)}</strong>"
+            trans_plain = f"{ch.old_status} → {ch.new_status} ({stage_txt})"
+            trans_html = (
+                f"<span style='color:#64748B;text-decoration:line-through;'>{escape(ch.old_status)}</span>"
+                f"&nbsp;&nbsp;<span style='color:#C85A3A;font-weight:700;'>&rarr;</span>&nbsp;&nbsp;"
+                f"<strong style='color:#C85A3A;font-size:15px;'>{escape(ch.new_status)}</strong>"
             )
-        plain_lines.append(f"- {short_j} ({m.journal}){mid_txt}")
-        plain_lines.append(f"  标题：{m.title}")
-        plain_lines.append(f"  状态：{transition_plain}")
-        plain_lines.append("")
 
-        html_rows.append(
+        # Plain-text block
+        plain_lines.append(f"期刊 / 会议：{short_j}（{m.journal}）" if short_j != m.journal else f"期刊 / 会议：{m.journal}")
+        plain_lines.append(f"论文题目：{m.title}")
+        if m.manuscript_id:
+            plain_lines.append(f"稿件编号：{m.manuscript_id}")
+        plain_lines.append(f"初次投稿时间：{sub_display}")
+        plain_lines.append(f"状态更新时间：{now_str}")
+        plain_lines.append(f"状态变更：{trans_plain}")
+        if review_summary:
+            plain_lines.append(f"审稿进度：{review_summary}")
+        if m.detail_url:
+            plain_lines.append(f"详情链接：{m.detail_url}")
+
+        # Structured metadata rows in HTML
+        journal_html = (
+            f"<strong>{escape(short_j)}</strong>"
+            f"<span style='color:#64748B;font-size:12px;'> &nbsp;({escape(m.journal)})</span>"
+            if short_j != m.journal
+            else f"<strong>{escape(m.journal)}</strong>"
+        )
+        meta_rows = [
+            ("期刊 / 会议", journal_html),
+            ("稿件编号", escape(m.manuscript_id or "—")),
+            ("初次投稿时间", escape(sub_display)),
+            ("状态更新时间", escape(now_str)),
+        ]
+        if review_summary:
+            meta_rows.append(("审稿人进度", f"<strong style='color:#1E4E79;'>{escape(review_summary)}</strong>"))
+
+        meta_table_html = "".join(
             f"""
             <tr>
-              <td style="padding:14px 16px;border-bottom:1px solid #ECE8E0;">
-                <div style="font-size:12px;color:#64748B;margin-bottom:4px;">
-                  <strong>{escape(short_j)}</strong>{escape(mid_txt)}
-                  &nbsp;&nbsp;
-                  <span style="background:#F1F5F9;color:{m.stage.color_hex};padding:2px 8px;border-radius:10px;font-weight:600;">
-                    {escape(stage_txt)}
-                  </span>
+              <td style="padding:5px 10px 5px 0;width:104px;color:#64748B;font-size:12.5px;vertical-align:top;white-space:nowrap;">{label}</td>
+              <td style="padding:5px 0;color:#1E293B;font-size:13px;vertical-align:top;">{val_html}</td>
+            </tr>
+            """
+            for label, val_html in meta_rows
+        )
+
+        # Optional recent timeline (latest 4 transitions)
+        ev_list = histories.get(m.uid) or []
+        timeline_html = ""
+        if ev_list:
+            recent = ev_list[-4:]
+            plain_lines.append("状态轨迹：")
+            tl_items: list[str] = []
+            for ev in recent:
+                ts = ev.detected_at[:10]
+                plain_lines.append(f"  - {ts} {ev.new_status}")
+                tl_items.append(
+                    f"<div style='font-size:12px;color:#475569;padding:2px 0;'>"
+                    f"<span style='color:#94A3B8;font-family:Consolas,monospace;'>{escape(ts)}</span>"
+                    f"&nbsp;&nbsp;{escape(ev.new_status)}</div>"
+                )
+            timeline_html = (
+                "<div style='margin-top:12px;padding-top:10px;border-top:1px dashed #E2DDD4;'>"
+                "<div style='font-size:12px;font-weight:700;color:#475569;margin-bottom:4px;'>状态轨迹</div>"
+                + "".join(tl_items)
+                + "</div>"
+            )
+
+        action_html = ""
+        if m.detail_url and m.detail_url.startswith(("http://", "https://")):
+            action_html = (
+                "<div style='margin-top:14px;'>"
+                f"<a href='{escape(m.detail_url)}' target='_blank' "
+                "style='display:inline-block;background:#1E293B;color:#FFFFFF;text-decoration:none;"
+                "padding:8px 16px;border-radius:8px;font-size:12.5px;font-weight:600;'>"
+                "打开投稿系统查看详情 &rarr;</a></div>"
+            )
+
+        plain_lines.append("")
+        html_cards.append(
+            f"""
+            <tr>
+              <td style="padding:18px 20px;border-bottom:1px solid #ECE8E0;">
+                <div style="font-size:16px;font-weight:700;color:#161C28;line-height:1.45;margin-bottom:12px;">
+                  {escape(m.title)}
                 </div>
-                <div style="font-size:11px;color:#94A3B8;margin-bottom:5px;">{escape(m.journal)}</div>
-                <div style="font-size:14px;font-weight:600;color:#1E293B;margin-bottom:6px;">{escape(m.title)}</div>
-                <div style="font-size:13px;color:#334155;">{transition_html}</div>
+                <div style="background:#FFF8F5;border:1px solid #F3D4C8;border-radius:10px;padding:10px 14px;margin-bottom:14px;">
+                  <div style="font-size:11.5px;color:#9A3412;font-weight:600;margin-bottom:4px;">
+                    状态变更：<span style="color:{m.stage.color_hex};">{escape(stage_txt)}</span>
+                  </div>
+                  <div style="font-size:14px;line-height:1.5;">{trans_html}</div>
+                </div>
+                <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">
+                  {meta_table_html}
+                </table>
+                {timeline_html}
+                {action_html}
               </td>
             </tr>
             """
         )
 
-    # Invisible preheader ensures WeChat / QQ Mail preview lines show manuscript ID & title immediately
     preheader_html = (
         "<div style='display:none;font-size:1px;color:#F7F6F3;line-height:1px;"
         "max-height:0px;max-width:0px;opacity:0;overflow:hidden;'>"
@@ -250,19 +344,19 @@ def render_change_email_parts(changes: list[StatusChange]) -> tuple[str, str, st
 
     html_body = f"""<!doctype html>
 <html>
-<body style="margin:0;padding:24px;background:#F7F6F3;font-family:'Microsoft YaHei','Segoe UI',sans-serif;">
+<body style="margin:0;padding:20px;background:#F7F6F3;font-family:'Microsoft YaHei','Segoe UI',sans-serif;">
   {preheader_html}
   <table width="100%" cellpadding="0" cellspacing="0" style="max-width:640px;margin:0 auto;background:#FFFFFF;border:1px solid #E5E1D8;border-radius:12px;overflow:hidden;">
     <tr>
-      <td style="background:#1E293B;color:#FFFFFF;padding:18px 20px;">
-        <div style="font-size:17px;font-weight:700;">{escape(subject)}</div>
-        <div style="font-size:12px;color:#CBD5E1;margin-top:4px;">检测时间：{now_str}，共 {len(changes)} 条更新</div>
+      <td style="background:#1E293B;color:#FFFFFF;padding:16px 20px;">
+        <div style="font-size:16px;font-weight:700;line-height:1.4;">{escape(subject)}</div>
+        <div style="font-size:12px;color:#CBD5E1;margin-top:4px;">{APP_NAME_ZH} &nbsp;|&nbsp; 更新时间：{now_str}</div>
       </td>
     </tr>
-    {''.join(html_rows)}
+    {''.join(html_cards)}
     <tr>
       <td style="padding:12px 20px;font-size:11px;color:#94A3B8;background:#FAF9F6;">
-        本邮件由本机运行的 {APP_NAME_ZH} v{APP_VERSION} 自动发送。
+        本邮件由本机运行的 {APP_NAME_ZH} v{APP_VERSION} 自动检测并发送。
       </td>
     </tr>
   </table>
@@ -432,7 +526,8 @@ def send_changes_async(store: TrackerStore, changes: list[StatusChange]) -> None
 
     def _job() -> None:
         try:
-            subject, plain_text, html_body = render_change_email_parts(changes)
+            histories = {ch.manuscript.uid: store.get_history(ch.manuscript.uid) for ch in changes}
+            subject, plain_text, html_body = render_change_email_parts(changes, histories=histories)
             send_email(config, subject, plain_text, html_body)
             via = "Resend" if config.provider == "resend" else "SMTP"
             store.add_log("info", "邮件提醒", f"已通过 {via} 向 {config.recipient} 发送 {len(changes)} 条状态更新邮件")
