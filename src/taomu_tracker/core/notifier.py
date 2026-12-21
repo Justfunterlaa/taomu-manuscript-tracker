@@ -7,6 +7,7 @@ from datetime import datetime
 from email.message import EmailMessage
 from html import escape
 import json
+import re
 import smtplib
 import ssl
 import threading
@@ -95,22 +96,111 @@ class EmailConfig:
         return bool(self.smtp_host.strip() and self.sender.strip() and self.password and self.recipient.strip())
 
 
+_JOURNAL_ABBREVS: dict[str, str] = {
+    "ieee transactions on neural networks and learning systems": "IEEE TNNLS",
+    "ieee transactions on industrial informatics": "IEEE TII",
+    "ieee transactions on pattern analysis and machine intelligence": "IEEE TPAMI",
+    "ieee transactions on fuzzy systems": "IEEE TFS",
+    "ieee transactions on systems, man and cybernetics: systems": "IEEE TSMC",
+    "ieee transactions on systems, man, and cybernetics: systems": "IEEE TSMC",
+    "ieee transactions on robotics": "IEEE T-RO",
+    "ieee transactions on automation science and engineering": "IEEE T-ASE",
+    "ieee transactions on automatic control": "IEEE TAC",
+    "ieee transactions on control systems technology": "IEEE TCST",
+    "ieee transactions on cybernetics": "IEEE TCYB",
+    "ieee transactions on image processing": "IEEE TIP",
+    "ieee transactions on medical imaging": "IEEE TMI",
+    "ieee transactions on industrial electronics": "IEEE TIE",
+    "ieee transactions on power systems": "IEEE TPWRS",
+    "ieee transactions on intelligent transportation systems": "IEEE T-ITS",
+    "ieee transactions on multimedia": "IEEE TMM",
+    "ieee transactions on circuits and systems for video technology": "IEEE TCSVT",
+    "ieee transactions on visualization and computer graphics": "IEEE TVCG",
+    "ieee transactions on mobile computing": "IEEE TMC",
+    "ieee transactions on knowledge and data engineering": "IEEE TKDE",
+    "ieee robotics and automation letters": "IEEE RA-L",
+    "ieee control systems letters": "IEEE L-CSS",
+    "ieee/caa journal of automatica sinica": "IEEE/CAA JAS",
+    "ieee/asme transactions on mechatronics": "IEEE/ASME TMECH",
+    "ieee internet of things journal": "IEEE IoTJ",
+    "nature communications": "Nat. Commun.",
+    "nature machine intelligence": "Nat. Mach. Intell.",
+    "medical image analysis": "MedIA",
+    "pattern recognition": "PR",
+    "neural networks": "Neural Netw.",
+    "applied energy": "Appl. Energy",
+    "scientific reports": "Sci. Rep.",
+    "advanced functional materials": "AFM",
+    "advanced science": "Adv. Sci.",
+}
+
+_STOP_WORDS = {"on", "of", "and", "in", "for", "the", "to", "with", "a", "an", "&"}
+
+
+def abbreviate_journal(journal: str, manuscript_id: str = "") -> str:
+    """Convert verbose academic journal names into compact, recognizable abbreviations."""
+    name = " ".join((journal or "").split()).strip()
+    if not name:
+        return "稿件"
+    low = name.lower()
+    if low in _JOURNAL_ABBREVS:
+        return _JOURNAL_ABBREVS[low]
+    if len(name) <= 18:
+        return name
+
+    # Heuristic for IEEE Transactions on ... / IEEE Journal of ...
+    m = re.match(r"^ieee\s+transactions\s+on\s+(.+)$", name, re.IGNORECASE)
+    if m:
+        tail = re.sub(r"[^A-Za-z0-9\s]", " ", m.group(1))
+        words = [w for w in tail.split() if w.lower() not in _STOP_WORDS]
+        if words:
+            acronym = "".join(w[0].upper() for w in words[:6])
+            return f"IEEE T{acronym}"
+
+    # Fallback: use clean uppercase prefix from manuscript ID when journal is long (e.g. TNNLS-2026-...)
+    if manuscript_id:
+        id_pref = re.match(r"^([A-Za-z]{2,8})[-_/]\d", manuscript_id.strip())
+        if id_pref:
+            code = id_pref.group(1).upper()
+            return f"IEEE {code}" if low.startswith("ieee") else code
+
+    return name[:22].rstrip() + "…"
+
+
 def render_change_email_parts(changes: list[StatusChange]) -> tuple[str, str, str]:
-    """Build (subject, plain_text, html_body) for a batch of manuscript status transitions."""
+    """Build compact subject, plain text, and HTML body with WeChat/mobile-friendly preheader."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     first = changes[0].manuscript
-    if len(changes) == 1:
-        subject = f"[{APP_NAME_ZH}] 状态更新：{first.journal} -> {changes[0].new_status}"
-    else:
-        subject = f"[{APP_NAME_ZH}] {len(changes)} 篇稿件状态有更新（{first.journal} 等）"
+    first_short = abbreviate_journal(first.journal, first.manuscript_id)
 
-    plain_lines = [
-        f"{APP_NAME_ZH} 检测到以下稿件状态变动（{now_str}）：",
-        "",
-    ]
+    if len(changes) == 1:
+        ch0 = changes[0]
+        if ch0.is_new:
+            subject = f"{first_short} 新稿件：{ch0.new_status}"
+        elif ch0.old_status:
+            subject = f"{first_short}：{ch0.old_status} → {ch0.new_status}"
+        else:
+            subject = f"{first_short}：{ch0.new_status}"
+        id_piece = f"{first.manuscript_id}｜" if first.manuscript_id else ""
+        preheader = f"{id_piece}{first.stage.label_zh}｜{first.title}"
+    else:
+        shorts = []
+        for ch in changes:
+            s = abbreviate_journal(ch.manuscript.journal, ch.manuscript.manuscript_id)
+            if s not in shorts:
+                shorts.append(s)
+        joined = "、".join(shorts[:3]) + (" 等" if len(shorts) > 3 else "")
+        subject = f"{len(changes)} 篇状态更新：{joined}"
+        preheader = "；".join(
+            f"{abbreviate_journal(c.manuscript.journal, c.manuscript.manuscript_id)} {c.new_status}"
+            for c in changes[:3]
+        )
+
+    plain_lines = [preheader, ""]
     html_rows: list[str] = []
     for ch in changes:
         m = ch.manuscript
+        short_j = abbreviate_journal(m.journal, m.manuscript_id)
         stage_txt = m.stage.label_bilingual
         mid_txt = f" [{m.manuscript_id}]" if m.manuscript_id else ""
         if ch.is_new:
@@ -126,7 +216,7 @@ def render_change_email_parts(changes: list[StatusChange]) -> tuple[str, str, st
                 f" &rarr; "
                 f"<strong style='color:#C85A3A;'>{escape(ch.new_status)}</strong>"
             )
-        plain_lines.append(f"- {m.journal}{mid_txt}")
+        plain_lines.append(f"- {short_j} ({m.journal}){mid_txt}")
         plain_lines.append(f"  标题：{m.title}")
         plain_lines.append(f"  状态：{transition_plain}")
         plain_lines.append("")
@@ -136,12 +226,13 @@ def render_change_email_parts(changes: list[StatusChange]) -> tuple[str, str, st
             <tr>
               <td style="padding:14px 16px;border-bottom:1px solid #ECE8E0;">
                 <div style="font-size:12px;color:#64748B;margin-bottom:4px;">
-                  <strong>{escape(m.journal)}</strong>{escape(mid_txt)}
+                  <strong>{escape(short_j)}</strong>{escape(mid_txt)}
                   &nbsp;&nbsp;
                   <span style="background:#F1F5F9;color:{m.stage.color_hex};padding:2px 8px;border-radius:10px;font-weight:600;">
                     {escape(stage_txt)}
                   </span>
                 </div>
+                <div style="font-size:11px;color:#94A3B8;margin-bottom:5px;">{escape(m.journal)}</div>
                 <div style="font-size:14px;font-weight:600;color:#1E293B;margin-bottom:6px;">{escape(m.title)}</div>
                 <div style="font-size:13px;color:#334155;">{transition_html}</div>
               </td>
@@ -149,13 +240,22 @@ def render_change_email_parts(changes: list[StatusChange]) -> tuple[str, str, st
             """
         )
 
+    # Invisible preheader ensures WeChat / QQ Mail preview lines show manuscript ID & title immediately
+    preheader_html = (
+        "<div style='display:none;font-size:1px;color:#F7F6F3;line-height:1px;"
+        "max-height:0px;max-width:0px;opacity:0;overflow:hidden;'>"
+        f"{escape(preheader)}&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;"
+        "</div>"
+    )
+
     html_body = f"""<!doctype html>
 <html>
 <body style="margin:0;padding:24px;background:#F7F6F3;font-family:'Microsoft YaHei','Segoe UI',sans-serif;">
+  {preheader_html}
   <table width="100%" cellpadding="0" cellspacing="0" style="max-width:640px;margin:0 auto;background:#FFFFFF;border:1px solid #E5E1D8;border-radius:12px;overflow:hidden;">
     <tr>
       <td style="background:#1E293B;color:#FFFFFF;padding:18px 20px;">
-        <div style="font-size:17px;font-weight:700;">{APP_NAME_ZH} - 稿件状态变更提醒</div>
+        <div style="font-size:17px;font-weight:700;">{escape(subject)}</div>
         <div style="font-size:12px;color:#CBD5E1;margin-top:4px;">检测时间：{now_str}，共 {len(changes)} 条更新</div>
       </td>
     </tr>

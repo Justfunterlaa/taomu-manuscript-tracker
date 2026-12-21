@@ -9,6 +9,7 @@ from taomu_tracker.core.crypto import SecretVault
 from taomu_tracker.core.models import ManuscriptRecord, Stage, StatusChange
 from taomu_tracker.core.notifier import (
     EmailConfig,
+    abbreviate_journal,
     build_change_email,
     load_email_config,
     send_email,
@@ -18,12 +19,30 @@ from taomu_tracker.core.storage import TrackerStore
 
 
 class TestEmailNotifier(unittest.TestCase):
+    def test_journal_abbreviation(self):
+        self.assertEqual(
+            abbreviate_journal("IEEE Transactions on Neural Networks and Learning Systems"),
+            "IEEE TNNLS",
+        )
+        self.assertEqual(
+            abbreviate_journal("IEEE Transactions on Industrial Informatics"),
+            "IEEE TII",
+        )
+        self.assertEqual(
+            abbreviate_journal("IEEE Transactions on Fuzzy Systems"),
+            "IEEE TFS",
+        )
+        self.assertEqual(
+            abbreviate_journal("IEEE Transactions on Some Brand New Area"),
+            "IEEE TSBNA",
+        )
+
     def test_build_change_email_content(self):
         rec = ManuscriptRecord(
             uid="ms_test1",
             account_id="acc_1",
             adapter_id="ieee_portal",
-            journal="IEEE TNNLS",
+            journal="IEEE Transactions on Neural Networks and Learning Systems",
             manuscript_id="TNNLS-2026-P-53338",
             title="Multi-Robot Task Planning",
             raw_status="Under Review",
@@ -34,12 +53,12 @@ class TestEmailNotifier(unittest.TestCase):
             "sender@qq.com",
             "dest@qq.com",
         )
-        self.assertIn("IEEE TNNLS", msg["Subject"])
-        self.assertIn("Under Review", msg["Subject"])
+        self.assertEqual(msg["Subject"], "IEEE TNNLS：With Editor → Under Review")
+        self.assertNotIn("桃牧投稿追踪", msg["Subject"])
         self.assertEqual(msg["To"], "dest@qq.com")
         plain = msg.get_body(preferencelist=("plain",)).get_content()
         html = msg.get_body(preferencelist=("html",)).get_content()
-        self.assertIn("With Editor -> Under Review", plain)
+        self.assertIn("TNNLS-2026-P-53338", plain)
         self.assertIn("外审中 (Under Review)", html)
 
     def test_encrypted_email_password_persistence(self):
