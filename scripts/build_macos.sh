@@ -2,7 +2,7 @@
 # Build standalone macOS .app bundle and distributable .dmg for Taomu Manuscript Tracker.
 set -euo pipefail
 
-VERSION="${1:-1.4.0}"
+VERSION="${1:-1.5.0}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"

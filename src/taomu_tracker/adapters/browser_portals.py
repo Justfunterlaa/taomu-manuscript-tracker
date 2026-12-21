@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from html import unescape
 import re
+import time
 from typing import Callable
 from urllib.parse import urljoin
 
@@ -337,23 +338,68 @@ def _poll_browser_portal(
             except Exception:
                 pass
 
-        manuscripts: list[ParsedManuscript] = []
-        if use_card_extractor:
-            manuscripts.extend(extract_rex_manuscripts(html, account.display_name, base_url=cur_url))
+        def _extract_now(cur_h: str, cur_u: str) -> list[ParsedManuscript]:
+            found_items: list[ParsedManuscript] = []
+            if use_card_extractor:
+                found_items.extend(extract_rex_manuscripts(cur_h, account.display_name, base_url=cur_u))
+            if not found_items:
+                for doc_url, doc_html in collect_frame_snapshots(page):
+                    found_items.extend(
+                        extract_manuscripts_from_html(
+                            doc_html,
+                            base_url=doc_url,
+                            default_journal=account.display_name,
+                        )
+                    )
+            if not found_items and use_card_extractor:
+                found_items.extend(_card_js_extractor(page, account.display_name))
+            return _dedupe_manuscripts(found_items)
 
-        if not manuscripts:
-            for doc_url, doc_html in collect_frame_snapshots(page):
-                found = extract_manuscripts_from_html(
-                    doc_html,
-                    base_url=doc_url,
-                    default_journal=account.display_name,
-                )
-                manuscripts.extend(found)
+        deduped = _extract_now(html, cur_url)
 
-        if not manuscripts and use_card_extractor:
-            manuscripts.extend(_card_js_extractor(page, account.display_name))
+        # Modern React/SPA portals (IEEE ReX, Springer SNAPP, Wiley ReX) often render the page shell
+        # before the async submissions XHR finishes; wait up to 10s before concluding empty.
+        if not deduped and use_card_extractor:
+            spa_deadline = time.monotonic() + 10.0
+            empty_hints = (
+                "no submissions",
+                "0 submissions",
+                "haven't started any",
+                "you have no manuscripts",
+                "暂无稿件",
+            )
+            while time.monotonic() < spa_deadline:
+                try:
+                    page.wait_for_timeout(900)
+                    cur_url = page.url or cur_url
+                    title = (page.title() or title).strip()
+                    html = page.content() or html
+                except Exception:
+                    break
+                if looks_like_challenge_page(html, cur_url, title):
+                    return CheckResult(
+                        account_id=account.id,
+                        ok=False,
+                        needs_login=True,
+                        message="该平台触发了安全校验，请点击「打开网页登录」在浏览器窗口中完成验证并查看稿件页。",
+                    )
+                if looks_like_login_page(html, cur_url, title):
+                    return CheckResult(
+                        account_id=account.id,
+                        ok=False,
+                        needs_login=True,
+                        message="会话未登录或已过期，请点击「打开网页登录」在弹出的网页中完成登录。",
+                    )
+                deduped = _extract_now(html, cur_url)
+                if deduped:
+                    break
+                low_html = html.lower()
+                if any(hint in low_html for hint in empty_hints):
+                    break
 
-        deduped = _dedupe_manuscripts(manuscripts)
+        # Persist renewed session cookies & OIDC tokens so sliding sessions stay alive across restarts.
+        browser.save_context_session(ctx, pages=[page])
+
         return CheckResult(
             account_id=account.id,
             ok=True,

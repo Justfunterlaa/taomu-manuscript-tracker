@@ -134,6 +134,100 @@ class TestCryptoAndStorage(unittest.TestCase):
         self.assertTrue(icns_file.exists(), "macOS .icns icon must be present in assets/")
         self.assertEqual(icns_file.read_bytes()[:4], b"icns")
 
+    def test_encrypted_browser_session_cookie_and_storage_persistence(self):
+        class _FakePage:
+            def __init__(self, url: str, storage: dict[str, str]):
+                self.url = url
+                self._storage = storage
+
+            def evaluate(self, _js: str):
+                return dict(self._storage)
+
+        class _FakeContext:
+            def __init__(self, initial_cookies: list[dict], pages: list[_FakePage]):
+                self._cookies = list(initial_cookies)
+                self.pages = list(pages)
+                self.added_cookies: list[dict] = []
+                self.init_scripts: list[str] = []
+
+            def cookies(self):
+                return list(self._cookies)
+
+            def add_cookies(self, items: list[dict]):
+                self.added_cookies.extend(items)
+                self._cookies.extend(items)
+
+            def add_init_script(self, script: str):
+                self.init_scripts.append(script)
+
+        # Verify cookie sanitization (session cookies preserved, expired persistent dropped, SameSite=None secured)
+        s_cookie = browser_mod.sanitize_cookie_for_add(
+            {
+                "name": "KEYCLOAK_IDENTITY",
+                "value": "jwt-secret-token",
+                "domain": "auth.submission.researchexchange.com",
+                "path": "/realms/ieee/",
+                "expires": -1,
+                "httpOnly": True,
+                "secure": True,
+                "sameSite": "Lax",
+            }
+        )
+        self.assertIsNotNone(s_cookie)
+        self.assertNotIn("expires", s_cookie)
+        self.assertIsNone(
+            browser_mod.sanitize_cookie_for_add(
+                {"name": "OLD", "value": "x", "domain": ".ieee.org", "expires": 100.0},
+                now=9999999999.0,
+            )
+        )
+        none_ss = browser_mod.sanitize_cookie_for_add(
+            {"name": "CROSS", "value": "v", "domain": ".ieee.org", "expires": -1, "sameSite": "None", "secure": False}
+        )
+        self.assertTrue(none_ss["secure"])
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = pathlib.Path(td)
+            vault = SecretVault(tmp_path / "vault.key")
+            mgr = browser_mod.BrowserSessionManager(tmp_path / "profile", preferred_channel="chrome", vault=vault)
+
+            ctx1 = _FakeContext(
+                initial_cookies=[
+                    {
+                        "name": "KEYCLOAK_IDENTITY",
+                        "value": "super-secret-jwt-999",
+                        "domain": "auth.submission.researchexchange.com",
+                        "path": "/realms/ieee/",
+                        "expires": -1,
+                        "httpOnly": True,
+                        "secure": True,
+                        "sameSite": "Lax",
+                    }
+                ],
+                pages=[
+                    _FakePage(
+                        "https://ieee.submission.researchexchange.com/submission/dashboard",
+                        {"oidc.user:ieee": '{"access_token":"tok123"}'},
+                    )
+                ],
+            )
+            saved_n = mgr.save_context_session(ctx1, channel="chrome")
+            self.assertEqual(saved_n, 1)
+
+            enc_file = tmp_path / "profile" / "session_vault_chrome.enc"
+            self.assertTrue(enc_file.exists())
+            self.assertNotIn("super-secret-jwt-999", enc_file.read_text(encoding="utf-8"))
+
+            # Simulate browser restart where Chromium wiped all Session Cookies and sessionStorage
+            mgr2 = browser_mod.BrowserSessionManager(tmp_path / "profile", preferred_channel="chrome", vault=vault)
+            ctx2 = _FakeContext(initial_cookies=[], pages=[])
+            restored_n = mgr2.restore_context_session(ctx2, channel="chrome")
+            self.assertEqual(restored_n, 1)
+            self.assertEqual(ctx2.added_cookies[0]["name"], "KEYCLOAK_IDENTITY")
+            self.assertEqual(ctx2.added_cookies[0]["value"], "super-secret-jwt-999")
+            self.assertEqual(len(ctx2.init_scripts), 1)
+            self.assertIn("https://ieee.submission.researchexchange.com", ctx2.init_scripts[0])
+
 
 if __name__ == "__main__":
     unittest.main()

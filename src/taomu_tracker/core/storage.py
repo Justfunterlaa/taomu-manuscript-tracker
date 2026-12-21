@@ -24,7 +24,8 @@ from .models import (
 from .normalize import build_manuscript_uid, classify_stage, clean_text, normalize_date
 
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "poll_interval_minutes": 180,
+    "poll_interval_minutes": 60,
+    "check_on_startup": True,
     "notify_enabled": True,
     "minimize_to_tray": True,
     "theme": "light",

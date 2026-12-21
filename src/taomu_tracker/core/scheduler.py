@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 import time
 from typing import Callable
 
@@ -113,6 +114,8 @@ class PollScheduler(QObject):
         self._browser = browser
         self._worker: _PollWorker | None = None
         self._login_worker: _InteractiveLoginWorker | None = None
+        self._poll_interval_minutes: int = 60
+        self._next_poll_at: datetime | None = None
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.check_all)
         self.apply_settings()
@@ -125,10 +128,20 @@ class PollScheduler(QObject):
     def is_login_open(self) -> bool:
         return (self._login_worker is not None and self._login_worker.isRunning()) or self._browser.is_interactive_open
 
+    @property
+    def poll_interval_minutes(self) -> int:
+        return self._poll_interval_minutes
+
+    @property
+    def next_poll_at(self) -> datetime | None:
+        return self._next_poll_at
+
     def apply_settings(self) -> None:
         cfg = self._store.get_settings()
-        minutes = max(15, int(cfg.get("poll_interval_minutes", 180)))
+        minutes = max(15, int(cfg.get("poll_interval_minutes", 60)))
+        self._poll_interval_minutes = minutes
         self._browser.set_preferred_channel(str(cfg.get("browser_channel", "auto")))
+        self._next_poll_at = datetime.now() + timedelta(minutes=minutes)
         self._timer.start(minutes * 60 * 1000)
 
     def check_all(self) -> bool:
@@ -244,5 +257,7 @@ class PollScheduler(QObject):
             self.status_changes_detected.emit(changes)
 
     def _on_all_finished(self) -> None:
+        self._next_poll_at = datetime.now() + timedelta(minutes=self._poll_interval_minutes)
+        self._timer.start(self._poll_interval_minutes * 60 * 1000)
         self.poll_state_changed.emit(False)
         self._worker = None

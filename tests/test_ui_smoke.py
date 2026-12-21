@@ -39,11 +39,13 @@ class TestMainWindowSmoke(unittest.TestCase):
                 submitted_date="2026-06-01",
             )
 
-            win = MainWindow(store, scheduler)
+            win = MainWindow(store, scheduler, is_smoke_test=True)
             self.assertEqual(win._stat_labels["active"].text(), "1")
             self.assertEqual(win._stat_labels["under_review"].text(), "1")
             self.assertEqual(win._stat_labels["accepted"].text(), "1")
             self.assertEqual(win._ms_table.rowCount(), 1)
+            self.assertTrue(win._dash_refresh_btn.isEnabled())
+            self.assertTrue(bool(win._sync_info_lbl.text()))
 
             win._set_filter("all")
             self.assertEqual(win._ms_table.rowCount(), 2)

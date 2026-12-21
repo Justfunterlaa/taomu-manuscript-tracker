@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import pathlib
 import sys
 
@@ -55,6 +56,17 @@ from .dialogs import ManualManuscriptDialog, ManuscriptDetailDialog, PortalAccou
 from .theme import get_stylesheet
 
 
+def _format_local_dt(iso_utc: str, fmt: str = "%Y-%m-%d %H:%M") -> str:
+    """Convert stored UTC ISO timestamps (e.g. 2026-12-21T08:36:27Z) to local wall-clock time."""
+    if not iso_utc:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso_utc.replace("Z", "+00:00"))
+        return dt.astimezone().strftime(fmt)
+    except Exception:
+        return iso_utc[:16].replace("T", " ")
+
+
 class _TestEmailWorker(QThread):
     """Sends a test SMTP email off the GUI thread."""
 
@@ -75,15 +87,18 @@ class _TestEmailWorker(QThread):
 class MainWindow(QMainWindow):
     """Primary desktop interface for Taomu Manuscript Tracker."""
 
-    def __init__(self, store: TrackerStore, scheduler: PollScheduler) -> None:
+    def __init__(self, store: TrackerStore, scheduler: PollScheduler, *, is_smoke_test: bool = False) -> None:
         super().__init__()
         self._store = store
         self._scheduler = scheduler
+        self._is_smoke_test = is_smoke_test
         self._filter_mode = "active"
         self._force_quit = False
         self._tray_notified_once = False
         self._displayed_records: list[ManuscriptRecord] = []
         self._email_worker: _TestEmailWorker | None = None
+        self._sync_status_text: str = ""
+        self._expired_account: PortalAccount | None = None
 
         self.setWindowTitle(f"{APP_NAME_ZH} - {APP_NAME_EN} v{APP_VERSION}")
         self.resize(1200, 790)
@@ -99,6 +114,8 @@ class MainWindow(QMainWindow):
         self.refresh_all_views()
 
         QTimer.singleShot(1200, self._startup_hint)
+        if not self._is_smoke_test:
+            QTimer.singleShot(4500, self._maybe_startup_check)
 
     def _load_icon(self) -> QIcon:
         if sys.platform == "darwin":
@@ -226,9 +243,14 @@ class MainWindow(QMainWindow):
         head.addStretch(1)
         self._search_edit = QLineEdit()
         self._search_edit.setPlaceholderText("搜索期刊、稿件号、标题或状态...")
-        self._search_edit.setFixedWidth(250)
+        self._search_edit.setFixedWidth(230)
         self._search_edit.textChanged.connect(self._render_manuscript_table)
         head.addWidget(self._search_edit)
+        self._dash_refresh_btn = QPushButton("刷新状态")
+        self._dash_refresh_btn.setProperty("class", "PrimaryBtn")
+        self._dash_refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._dash_refresh_btn.clicked.connect(self._on_check_all)
+        head.addWidget(self._dash_refresh_btn)
         self._mark_seen_btn = QPushButton("全部标为已读")
         self._mark_seen_btn.clicked.connect(self._on_mark_all_seen)
         head.addWidget(self._mark_seen_btn)
@@ -236,6 +258,27 @@ class MainWindow(QMainWindow):
         export_btn.clicked.connect(self._on_export_markdown)
         head.addWidget(export_btn)
         layout.addLayout(head)
+
+        # Live sync & auto-poll status strip
+        sync_bar = QFrame()
+        sync_bar.setProperty("class", "Card")
+        sb = QHBoxLayout(sync_bar)
+        sb.setContentsMargins(14, 8, 14, 8)
+        sb.setSpacing(10)
+        self._sync_dot = QLabel("●")
+        self._sync_dot.setStyleSheet("color: #16A34A; font-size: 11px;")
+        self._sync_info_lbl = QLabel("自动轮询就绪")
+        self._sync_info_lbl.setProperty("class", "MutedText")
+        self._sync_info_lbl.setStyleSheet("font-size: 12px;")
+        self._relogin_quick_btn = QPushButton("重新登录")
+        self._relogin_quick_btn.setProperty("class", "AccentBtn")
+        self._relogin_quick_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._relogin_quick_btn.setVisible(False)
+        self._relogin_quick_btn.clicked.connect(self._on_quick_relogin)
+        sb.addWidget(self._sync_dot)
+        sb.addWidget(self._sync_info_lbl, 1)
+        sb.addWidget(self._relogin_quick_btn)
+        layout.addWidget(sync_bar)
 
         # 6 bilingual academic stage stat cards
         stats_row = QHBoxLayout()
@@ -472,7 +515,7 @@ class MainWindow(QMainWindow):
         head_line.addStretch(1)
         info.addLayout(head_line)
 
-        ok_ts = f"上次成功：{acct.last_ok_at[:16].replace('T', ' ')}" if acct.last_ok_at else "尚未同步"
+        ok_ts = f"上次成功：{_format_local_dt(acct.last_ok_at)}" if acct.last_ok_at else "尚未同步"
         detail_msg = acct.last_error if acct.last_error else (acct.portal_url or "")
         detail_lbl = QLabel(f"{detail_msg}（{ok_ts}）" if detail_msg else ok_ts)
         detail_lbl.setWordWrap(True)
@@ -562,9 +605,18 @@ class MainWindow(QMainWindow):
         form.addRow(sec1)
 
         self._interval_combo = QComboBox()
-        for mins, label in ((60, "每 1 小时"), (180, "每 3 小时（推荐）"), (360, "每 6 小时"), (720, "每 12 小时")):
+        for mins, label in (
+            (30, "每 30 分钟"),
+            (60, "每 1 小时（推荐，可保持长会话活跃）"),
+            (180, "每 3 小时"),
+            (360, "每 6 小时"),
+            (720, "每 12 小时"),
+        ):
             self._interval_combo.addItem(label, mins)
         form.addRow("自动轮询频率：", self._interval_combo)
+
+        self._startup_check_cb = QCheckBox("启动软件后自动在后台静默刷新一次（已开启本机加密会话持久化，重启免重复验证）")
+        form.addRow("启动同步：", self._startup_check_cb)
 
         self._browser_combo = QComboBox()
         auto_label = (
@@ -794,6 +846,16 @@ class MainWindow(QMainWindow):
         if not self._store.list_accounts():
             self.statusBar().showMessage("欢迎使用桃牧投稿追踪：请到「平台与账号」点击出版社卡片直接网页登录。")
 
+    def _maybe_startup_check(self) -> None:
+        if self._is_smoke_test or self._force_quit:
+            return
+        cfg = self._store.get_settings()
+        if not cfg.get("check_on_startup", True):
+            return
+        auto_accounts = [a for a in self._store.list_accounts() if a.enabled and a.adapter_id != "manual"]
+        if auto_accounts and not self._scheduler.is_busy and not self._scheduler.is_login_open:
+            self._scheduler.check_all()
+
     def _apply_theme(self) -> None:
         theme = str(self._store.get_settings().get("theme", "light"))
         app = QApplication.instance()
@@ -824,8 +886,52 @@ class MainWindow(QMainWindow):
 
     def refresh_all_views(self) -> None:
         self._render_manuscript_table()
+        self._render_sync_banner()
         self._render_connected_accounts()
         self._render_logs()
+
+    def _render_sync_banner(self) -> None:
+        accounts = [a for a in self._store.list_accounts() if a.enabled and a.adapter_id != "manual"]
+        self._expired_account = None
+        if self._scheduler.is_busy:
+            self._sync_dot.setStyleSheet("color: #E06A4B; font-size: 11px;")
+            self._sync_info_lbl.setText(self._sync_status_text or "正在后台静默刷新稿件状态...")
+            self._relogin_quick_btn.setVisible(False)
+            return
+
+        if not accounts:
+            self._sync_dot.setStyleSheet("color: #94A3B8; font-size: 11px;")
+            self._sync_info_lbl.setText("尚未连接自动追踪平台，请前往「平台与账号」点击出版社卡片完成网页登录。")
+            self._relogin_quick_btn.setVisible(False)
+            return
+
+        expired = [a for a in accounts if a.last_status == "needs_login"]
+        if expired:
+            self._expired_account = expired[0]
+            names = "、".join(a.display_name for a in expired[:2])
+            self._sync_dot.setStyleSheet("color: #D97706; font-size: 11px;")
+            self._sync_info_lbl.setText(
+                f"{names} 登录会话已过期（重登一次后自动加密保持，重启软件免重复验证）"
+            )
+            self._relogin_quick_btn.setVisible(True)
+            return
+
+        latest_ok = max((a.last_ok_at for a in accounts if a.last_ok_at), default="")
+        latest_chk = max((a.last_checked_at for a in accounts if a.last_checked_at), default="")
+        ts_str = _format_local_dt(latest_ok or latest_chk) if (latest_ok or latest_chk) else "尚未刷新"
+        mins = self._scheduler.poll_interval_minutes
+        interval_lbl = f"{mins // 60} 小时" if mins >= 60 and mins % 60 == 0 else f"{mins} 分钟"
+        nxt = self._scheduler.next_poll_at
+        nxt_str = f"，下次约 {nxt.strftime('%H:%M')}" if nxt else ""
+        self._sync_dot.setStyleSheet("color: #16A34A; font-size: 11px;")
+        self._sync_info_lbl.setText(
+            f"上次刷新：{ts_str}  |  后台自动轮询运行中（每 {interval_lbl}{nxt_str}）"
+        )
+        self._relogin_quick_btn.setVisible(False)
+
+    def _on_quick_relogin(self) -> None:
+        if self._expired_account is not None:
+            self._login_account(self._expired_account)
 
     def _render_manuscript_table(self) -> None:
         all_items = self._store.list_manuscripts(include_archived=False)
@@ -912,16 +1018,17 @@ class MainWindow(QMainWindow):
     def _render_logs(self) -> None:
         rows = self._store.list_logs(150)
         lines = [
-            f"[{r['created_at'][:19].replace('T', ' ')}] [{r['level'].upper()}] {r['source']} | {r['message']}"
+            f"[{_format_local_dt(r['created_at'], '%Y-%m-%d %H:%M:%S')}] [{r['level'].upper()}] {r['source']} | {r['message']}"
             for r in rows
         ]
         self._log_view.setPlainText("\n".join(lines) if lines else "暂无运行日志。")
 
     def _load_settings_controls(self) -> None:
         cfg = self._store.get_settings()
-        idx = self._interval_combo.findData(int(cfg.get("poll_interval_minutes", 180)))
+        idx = self._interval_combo.findData(int(cfg.get("poll_interval_minutes", 60)))
         if idx >= 0:
             self._interval_combo.setCurrentIndex(idx)
+        self._startup_check_cb.setChecked(bool(cfg.get("check_on_startup", True)))
         bidx = self._browser_combo.findData(str(cfg.get("browser_channel", "auto")))
         if bidx >= 0:
             self._browser_combo.setCurrentIndex(bidx)
@@ -1120,6 +1227,7 @@ class MainWindow(QMainWindow):
         self._store.save_settings(
             {
                 "poll_interval_minutes": self._interval_combo.currentData(),
+                "check_on_startup": self._startup_check_cb.isChecked(),
                 "browser_channel": self._browser_combo.currentData(),
                 "theme": self._theme_combo.currentData(),
                 "notify_enabled": self._notify_cb.isChecked(),
@@ -1129,6 +1237,7 @@ class MainWindow(QMainWindow):
         )
         self._scheduler.apply_settings()
         self._apply_theme()
+        self._render_sync_banner()
         self.statusBar().showMessage("常规设置已保存。")
 
     def _collect_email_form(self) -> EmailConfig:
@@ -1250,14 +1359,21 @@ class MainWindow(QMainWindow):
 
     def _on_poll_state_changed(self, busy: bool) -> None:
         self._sync_now_btn.setEnabled(not busy)
-        self._sync_now_btn.setText("正在查询..." if busy else "立即查询全部")
+        self._sync_now_btn.setText("正在刷新..." if busy else "立即查询全部")
+        self._dash_refresh_btn.setEnabled(not busy)
+        self._dash_refresh_btn.setText("正在刷新..." if busy else "刷新状态")
         if not busy:
-            self.statusBar().showMessage("查询完成。")
+            self._sync_status_text = ""
+            self.statusBar().showMessage("后台查询完成。")
+        self._render_sync_banner()
 
     def _on_account_checking(self, account_id: str) -> None:
         acct = self._store.get_account(account_id)
         if acct:
-            self.statusBar().showMessage(f"正在查询：{acct.display_name}...")
+            msg = f"正在后台静默刷新：{acct.display_name}..."
+            self._sync_status_text = msg
+            self.statusBar().showMessage(msg)
+            self._render_sync_banner()
 
     def _on_account_updated(self, result: CheckResult, _changes: list[StatusChange]) -> None:
         self.refresh_all_views()

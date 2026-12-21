@@ -89,10 +89,14 @@ def main(argv: list[str] | None = None) -> int:
     vault = SecretVault(vault_key_path())
     store = TrackerStore(db_path(), vault)
     settings = store.get_settings()
-    browser = BrowserSessionManager(browser_profile_dir(), str(settings.get("browser_channel", "auto")))
+    browser = BrowserSessionManager(
+        browser_profile_dir(),
+        str(settings.get("browser_channel", "auto")),
+        vault=vault,
+    )
     scheduler = PollScheduler(store, browser)
 
-    win = MainWindow(store, scheduler)
+    win = MainWindow(store, scheduler, is_smoke_test=args.smoke_test)
     server = None if args.smoke_test else _start_instance_server(win._restore_from_tray)
     if sys.platform == "darwin":
         # Clicking the macOS Dock icon restores the window when hidden in the menu bar.
