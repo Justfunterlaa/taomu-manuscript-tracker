@@ -42,6 +42,7 @@ from ..adapters import get_adapter, list_adapter_metas
 from ..adapters.base import AdapterMeta
 from ..core.browser import InteractiveLoginResult
 from ..core.models import CheckResult, ManuscriptRecord, PortalAccount, Stage, StatusChange
+from ..core.normalize import format_due_countdown
 from ..core.notifier import (
     RESEND_DEFAULT_FROM,
     SMTP_PRESET_MAP,
@@ -336,9 +337,9 @@ class MainWindow(QMainWindow):
         filter_row.addStretch(1)
         layout.addLayout(filter_row)
 
-        self._ms_table = QTableWidget(0, 5)
+        self._ms_table = QTableWidget(0, 6)
         self._ms_table.setHorizontalHeaderLabels(
-            ["期刊 / 会议", "稿件号", "论文标题", "当前状态", "更新日期"]
+            ["期刊 / 会议", "稿件号", "论文标题", "当前状态", "回复截稿时间", "更新日期"]
         )
         self._ms_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._ms_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -347,11 +348,12 @@ class MainWindow(QMainWindow):
         self._ms_table.setShowGrid(True)
         hdr = self._ms_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        hdr.resizeSection(0, 210)
+        hdr.resizeSection(0, 195)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         self._ms_table.doubleClicked.connect(self._on_open_selected_manuscript)
         layout.addWidget(self._ms_table, 1)
 
@@ -959,7 +961,7 @@ class MainWindow(QMainWindow):
             elif self._filter_mode in stage_filter_map and m.stage != stage_filter_map[self._filter_mode]:
                 continue
             if query:
-                hay = f"{m.journal} {m.manuscript_id} {m.title} {m.raw_status} {m.stage.label_bilingual}".lower()
+                hay = f"{m.journal} {m.manuscript_id} {m.title} {m.raw_status} {m.due_date} {m.stage.label_bilingual}".lower()
                 if query not in hay:
                     continue
             filtered.append(m)
@@ -976,10 +978,34 @@ class MainWindow(QMainWindow):
             status_display = self._format_status_cell(m)
             status_item = QTableWidgetItem(status_display)
             status_item.setForeground(QColor(m.stage.color_hex))
-            date_item = QTableWidgetItem(m.updated_date or m.submitted_date or m.status_changed_at[:10])
 
-            for col, item in enumerate((j_item, id_item, title_item, status_item, date_item)):
-                item.setToolTip(m.raw_status if col == 3 else (m.journal if col == 0 else m.title))
+            if m.due_date:
+                due_txt, due_days = format_due_countdown(m.due_date)
+                due_item = QTableWidgetItem(due_txt)
+                if due_days is not None and due_days <= 3:
+                    due_item.setForeground(QColor("#DC2626"))
+                elif due_days is not None and due_days <= 14:
+                    due_item.setForeground(QColor("#C85A3A"))
+                else:
+                    due_item.setForeground(QColor("#9A6324"))
+                fnt = due_item.font()
+                fnt.setBold(True)
+                due_item.setFont(fnt)
+            else:
+                due_item = QTableWidgetItem("—")
+                due_item.setForeground(QColor("#94A3B8"))
+
+            date_item = QTableWidgetItem(m.updated_date or m.submitted_date or _format_local_dt(m.status_changed_at, "%Y-%m-%d"))
+
+            for col, item in enumerate((j_item, id_item, title_item, status_item, due_item, date_item)):
+                if col == 3:
+                    item.setToolTip(m.raw_status)
+                elif col == 4:
+                    item.setToolTip(f"回复截稿时间：{m.due_date}" if m.due_date else "暂无截稿日期（双击可手动设置）")
+                elif col == 0:
+                    item.setToolTip(m.journal)
+                else:
+                    item.setToolTip(m.title)
                 self._ms_table.setItem(row, col, item)
             self._ms_table.setRowHeight(row, 42)
 
@@ -1105,6 +1131,7 @@ class MainWindow(QMainWindow):
                 title=dlg.title_edit.text(),
                 raw_status=dlg.status_combo.currentText(),
                 submitted_date=dlg.date_edit.text(),
+                due_date=dlg.due_edit.text(),
                 detail_url=dlg.url_edit.text(),
             )
             self.refresh_all_views()
@@ -1118,12 +1145,22 @@ class MainWindow(QMainWindow):
         if rec.unseen:
             self._store.mark_seen(rec.uid)
         events = self._store.get_history(rec.uid)
-        dlg = ManuscriptDetailDialog(rec, events, on_manual_update=self._on_manual_status_update, parent=self)
+        dlg = ManuscriptDetailDialog(
+            rec,
+            events,
+            on_manual_update=self._on_manual_status_update,
+            on_due_update=self._on_update_due_date,
+            parent=self,
+        )
         dlg.exec()
         self.refresh_all_views()
 
     def _on_manual_status_update(self, uid: str, new_status: str) -> None:
         self._store.update_manual_status(uid, new_status)
+        self.refresh_all_views()
+
+    def _on_update_due_date(self, uid: str, due_date: str) -> None:
+        self._store.update_manuscript_due_date(uid, due_date)
         self.refresh_all_views()
 
     def _on_delete_selected_manuscript(self) -> None:

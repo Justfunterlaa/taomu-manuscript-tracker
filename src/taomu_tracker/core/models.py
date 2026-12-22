@@ -100,6 +100,7 @@ class ParsedManuscript:
     raw_status: str
     submitted_date: str = ""
     updated_date: str = ""
+    due_date: str = ""
     detail_url: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -118,6 +119,7 @@ class ManuscriptRecord:
     stage: Stage
     submitted_date: str = ""
     updated_date: str = ""
+    due_date: str = ""
     detail_url: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
     first_seen_at: str = ""

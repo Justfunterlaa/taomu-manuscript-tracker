@@ -1,9 +1,16 @@
 """Tests for manuscript status classification, date normalization, and UID stability."""
 
+from datetime import datetime
 import unittest
 
 from taomu_tracker.core.models import Stage
-from taomu_tracker.core.normalize import build_manuscript_uid, classify_stage, normalize_date
+from taomu_tracker.core.normalize import (
+    build_manuscript_uid,
+    classify_stage,
+    format_due_countdown,
+    normalize_date,
+    normalize_due_date,
+)
 
 
 class TestNormalize(unittest.TestCase):
@@ -43,6 +50,19 @@ class TestNormalize(unittest.TestCase):
         t1 = build_manuscript_uid("acc_1", "", "Deep Spatial Planning for Robotics!")
         t2 = build_manuscript_uid("acc_1", "", "deep spatial planning for robotics")
         self.assertEqual(t1, t2)
+
+    def test_normalize_due_date_and_countdown(self):
+        self.assertEqual(
+            normalize_due_date("Due by 5 January 2027 at 12:59 GMT+8"),
+            "2027-01-05 12:59",
+        )
+        self.assertEqual(normalize_due_date("Revision Due: 15-Jan-2027"), "2027-01-15")
+        self.assertEqual(normalize_due_date("2027年1月5日"), "2027-01-05")
+        txt, days = format_due_countdown("2027-01-05 12:59", now_dt=datetime(2026, 12, 22, 9, 0))
+        self.assertEqual(days, 14)
+        self.assertEqual(txt, "2027-01-05 12:59（剩 14 天）")
+        txt0, d0 = format_due_countdown("2027-01-05", now_dt=datetime(2027, 1, 5, 10, 0))
+        self.assertEqual((txt0, d0), ("2027-01-05（今日截止）", 0))
 
 
 if __name__ == "__main__":

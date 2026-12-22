@@ -30,6 +30,7 @@ class TestMainWindowSmoke(unittest.TestCase):
                 title="Fast Hierarchical Planning",
                 raw_status="Under Review",
                 submitted_date="2026-11-15",
+                due_date="2027-01-10",
             )
             store.add_manual_manuscript(
                 journal="IEEE T-RO",
@@ -44,6 +45,8 @@ class TestMainWindowSmoke(unittest.TestCase):
             self.assertEqual(win._stat_labels["under_review"].text(), "1")
             self.assertEqual(win._stat_labels["accepted"].text(), "1")
             self.assertEqual(win._ms_table.rowCount(), 1)
+            self.assertEqual(win._ms_table.columnCount(), 6)
+            self.assertIn("2027-01-10", win._ms_table.item(0, 4).text())
             self.assertTrue(win._dash_refresh_btn.isEnabled())
             self.assertTrue(bool(win._sync_info_lbl.text()))
 

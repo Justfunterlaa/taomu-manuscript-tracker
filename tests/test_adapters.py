@@ -221,6 +221,34 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual(items[1].manuscript_id, "TII-26-11292")
         self.assertEqual(items[1].submitted_date, "2026-11-13")
 
+    def test_ieee_rex_in_revision_extracts_due_date(self):
+        html = """
+        <div>All Submission Statuses</div>
+        <div>Author Role</div>
+        <div>Submitting Author Only</div>
+        <div>IEEE Transactions on Industrial Informatics</div>
+        <div>Regular Paper</div>
+        <h3>Redundancy-Based Data-Driven Iterative Learning Control</h3>
+        <div>Submission Status</div><div>In Revision</div><div>(Revision 1)</div>
+        <div>Manuscript ID</div><div>TII-26-11292</div>
+        <div>Submitted On</div><div>13 November 2026 by Tao Shi</div>
+        <div>Due by 5 January 2027 at 12:59 GMT+8</div>
+        <a href="/submission/revise/11292">Revise Submission</a>
+        """
+        items = extract_rex_manuscripts(
+            html,
+            default_journal="IEEE Author Portal",
+            base_url="https://ieee.submission.researchexchange.com/submission/dashboard",
+        )
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].manuscript_id, "TII-26-11292")
+        self.assertEqual(items[0].raw_status, "In Revision")
+        self.assertEqual(items[0].due_date, "2027-01-05 12:59")
+        self.assertEqual(
+            items[0].detail_url,
+            "https://ieee.submission.researchexchange.com/submission/revise/11292",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

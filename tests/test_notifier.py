@@ -66,6 +66,31 @@ class TestEmailNotifier(unittest.TestCase):
         self.assertIn("打开投稿系统查看详情", html)
         self.assertIn("外审中 (Under Review)", html)
 
+        # Verify revision due date appears prominently in both plain text and HTML cards
+        rev_rec = ManuscriptRecord(
+            uid="ms_rev1",
+            account_id="acc_1",
+            adapter_id="ieee_portal",
+            journal="IEEE Transactions on Industrial Informatics",
+            manuscript_id="TII-26-11292",
+            title="Redundancy-Based Data-Driven Iterative Learning Control",
+            raw_status="In Revision",
+            stage=Stage.REVISION,
+            submitted_date="2026-11-13",
+            due_date="2027-01-05 12:59",
+            detail_url="https://ieee.submission.researchexchange.com/submission/dashboard",
+        )
+        rev_msg = build_change_email(
+            [StatusChange(manuscript=rev_rec, old_status="Under Review", new_status="In Revision")],
+            "sender@qq.com",
+            "dest@qq.com",
+        )
+        rev_plain = rev_msg.get_body(preferencelist=("plain",)).get_content()
+        rev_html = rev_msg.get_body(preferencelist=("html",)).get_content()
+        self.assertIn("回复截稿时间：2027-01-05 12:59", rev_plain)
+        self.assertIn("回复截稿时间", rev_html)
+        self.assertIn("2027-01-05 12:59", rev_html)
+
     def test_encrypted_email_password_persistence(self):
         with tempfile.TemporaryDirectory() as td:
             p = pathlib.Path(td)

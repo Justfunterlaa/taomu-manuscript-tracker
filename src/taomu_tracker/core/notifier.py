@@ -17,6 +17,7 @@ import urllib.request
 
 from .. import APP_NAME_ZH, APP_VERSION
 from .models import StatusChange, StatusEvent
+from .normalize import format_due_countdown
 
 if TYPE_CHECKING:
     from .storage import TrackerStore
@@ -167,6 +168,16 @@ def abbreviate_journal(journal: str, manuscript_id: str = "") -> str:
     return name[:22].rstrip() + "…"
 
 
+def _format_local_date(iso_utc: str) -> str:
+    if not iso_utc:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso_utc.replace("Z", "+00:00"))
+        return dt.astimezone().strftime("%Y-%m-%d")
+    except Exception:
+        return iso_utc[:10]
+
+
 def _days_since(date_str: str, now_dt: datetime) -> int | None:
     """Compute elapsed days from a YYYY-MM-DD submission date to now_dt."""
     if not date_str or len(date_str) < 10:
@@ -213,7 +224,17 @@ def render_change_email_parts(
         else:
             subject = f"{first_short}：{ch0.new_status}"
         days0 = _days_since(first.submitted_date, now_dt)
-        bits = [b for b in (first.manuscript_id, f"已投 {days0} 天" if days0 is not None else "", first.title) if b]
+        due_pre = f"截稿 {first.due_date}" if first.due_date else ""
+        bits = [
+            b
+            for b in (
+                first.manuscript_id,
+                due_pre,
+                f"已投 {days0} 天" if days0 is not None else "",
+                first.title,
+            )
+            if b
+        ]
         preheader = "｜".join(bits)
     else:
         shorts = []
@@ -261,6 +282,9 @@ def render_change_email_parts(
             plain_lines.append(f"稿件编号：{m.manuscript_id}")
         plain_lines.append(f"初次投稿时间：{sub_display}")
         plain_lines.append(f"状态更新时间：{now_str}")
+        due_display, due_days = format_due_countdown(m.due_date, now_dt) if m.due_date else ("", None)
+        if due_display:
+            plain_lines.append(f"回复截稿时间：{due_display}")
         plain_lines.append(f"状态变更：{trans_plain}")
         if review_summary:
             plain_lines.append(f"审稿进度：{review_summary}")
@@ -280,6 +304,14 @@ def render_change_email_parts(
             ("初次投稿时间", escape(sub_display)),
             ("状态更新时间", escape(now_str)),
         ]
+        if due_display:
+            due_color = "#DC2626" if (due_days is not None and due_days <= 3) else "#C85A3A"
+            meta_rows.append(
+                (
+                    "回复截稿时间",
+                    f"<strong style='color:{due_color};'>{escape(due_display)}</strong>",
+                )
+            )
         if review_summary:
             meta_rows.append(("审稿人进度", f"<strong style='color:#1E4E79;'>{escape(review_summary)}</strong>"))
 
@@ -301,7 +333,7 @@ def render_change_email_parts(
             plain_lines.append("状态轨迹：")
             tl_items: list[str] = []
             for ev in recent:
-                ts = ev.detected_at[:10]
+                ts = _format_local_date(ev.detected_at)
                 plain_lines.append(f"  - {ts} {ev.new_status}")
                 tl_items.append(
                     f"<div style='font-size:12px;color:#475569;padding:2px 0;'>"

@@ -23,6 +23,7 @@ from ..core.normalize import (
     clean_text,
     is_boilerplate_text,
     normalize_date,
+    normalize_due_date,
     normalize_status_text,
 )
 from .base import AdapterField, AdapterMeta, BasePortalAdapter, JournalPreset
@@ -74,7 +75,7 @@ def extract_rex_manuscripts(html: str, default_journal: str, base_url: str = "")
     overview_hrefs = [
         urljoin(base_url, unescape(m.group(1))) if base_url else unescape(m.group(1))
         for m in re.finditer(
-            r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>[^<]*submission\s+overview',
+            r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>[^<]*(?:submission\s+overview|revise\s+submission)',
             html,
             flags=re.IGNORECASE,
         )
@@ -98,6 +99,7 @@ def extract_rex_manuscripts(html: str, default_journal: str, base_url: str = "")
         status = ""
         mid = ""
         submitted = ""
+        due = ""
 
         end_scan = anchor_indices[card_idx + 1] if card_idx + 1 < len(anchor_indices) else min(len(lines), pos + 18)
         i = pos
@@ -116,6 +118,14 @@ def extract_rex_manuscripts(html: str, default_journal: str, base_url: str = "")
                 submitted = normalize_date(nxt)
                 i += 2
                 continue
+            if low in ("due date", "revision due", "revision deadline", "submit revision by", "deadline") and nxt and not due:
+                due = normalize_due_date(nxt)
+                i += 2
+                continue
+            if not due and re.match(r"^(?:due\s+(?:by|on)|revision\s+due|submit\s+revision\s+by|deadline)\b", low):
+                parsed_due = normalize_due_date(lines[i])
+                if parsed_due:
+                    due = parsed_due
             i += 1
 
         # Skip dashboard filter dropdowns ("Submission Status: All Submission Statuses")
@@ -137,6 +147,9 @@ def extract_rex_manuscripts(html: str, default_journal: str, base_url: str = "")
                 stop in low
                 for stop in (
                     "submission overview",
+                    "revise submission",
+                    "request an extension",
+                    "due by ",
                     "further information will be emailed",
                     "this submission is under",
                     "my submissions",
@@ -177,6 +190,7 @@ def extract_rex_manuscripts(html: str, default_journal: str, base_url: str = "")
                 title=title or mid,
                 raw_status=status,
                 submitted_date=submitted,
+                due_date=due,
                 detail_url=detail_url,
             )
         )

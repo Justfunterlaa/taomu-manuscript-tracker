@@ -27,6 +27,7 @@ from .normalize import (
     clean_text,
     is_boilerplate_text,
     normalize_date,
+    normalize_due_date,
     normalize_status_text,
 )
 
@@ -118,6 +119,7 @@ class TrackerStore:
                     stage TEXT NOT NULL,
                     submitted_date TEXT NOT NULL DEFAULT '',
                     updated_date TEXT NOT NULL DEFAULT '',
+                    due_date TEXT NOT NULL DEFAULT '',
                     detail_url TEXT NOT NULL DEFAULT '',
                     extra_json TEXT NOT NULL DEFAULT '{}',
                     first_seen_at TEXT NOT NULL,
@@ -148,6 +150,10 @@ class TrackerStore:
                 );
                 """
             )
+            # Non-destructive schema migration for databases created prior to v1.6.0
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(manuscripts)").fetchall()}
+            if "due_date" not in cols:
+                conn.execute("ALTER TABLE manuscripts ADD COLUMN due_date TEXT NOT NULL DEFAULT ''")
 
     # ───────────────────────── Settings ─────────────────────────
 
@@ -397,6 +403,7 @@ class TrackerStore:
             stage=stage,
             submitted_date=row["submitted_date"],
             updated_date=row["updated_date"],
+            due_date=row["due_date"] if "due_date" in row.keys() else "",
             detail_url=row["detail_url"],
             extra=extra,
             first_seen_at=row["first_seen_at"],
@@ -439,6 +446,7 @@ class TrackerStore:
                 stage = classify_stage(raw_status)
                 sub_date = normalize_date(item.submitted_date)
                 upd_date = normalize_date(item.updated_date)
+                due_date = normalize_due_date(item.due_date)
                 uid = build_manuscript_uid(account.id, mid, title)
                 extra_json = json.dumps(item.extra or {}, ensure_ascii=False)
 
@@ -454,9 +462,9 @@ class TrackerStore:
                         """
                         INSERT INTO manuscripts(
                             uid, account_id, adapter_id, journal, manuscript_id, title,
-                            raw_status, stage, submitted_date, updated_date, detail_url,
+                            raw_status, stage, submitted_date, updated_date, due_date, detail_url,
                             extra_json, first_seen_at, last_seen_at, status_changed_at, unseen, archived
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                         """,
                         (
                             uid,
@@ -469,6 +477,7 @@ class TrackerStore:
                             stage.value,
                             sub_date,
                             upd_date,
+                            due_date,
                             item.detail_url.strip(),
                             extra_json,
                             now,
@@ -500,12 +509,20 @@ class TrackerStore:
                     changed = normalize_status_text(old_status).lower() != raw_status.lower()
                     new_changed_at = now if changed else existing["status_changed_at"]
                     unseen_flag = 1 if changed else existing["unseen"]
+                    existing_due = existing["due_date"] if "due_date" in existing.keys() else ""
+                    if due_date:
+                        final_due = due_date
+                    elif stage == Stage.REVISION:
+                        final_due = existing_due
+                    else:
+                        final_due = ""
                     conn.execute(
                         """
                         UPDATE manuscripts
                         SET journal = ?, manuscript_id = ?, title = ?, raw_status = ?, stage = ?,
                             submitted_date = CASE WHEN ? != '' THEN ? ELSE submitted_date END,
                             updated_date = CASE WHEN ? != '' THEN ? ELSE updated_date END,
+                            due_date = ?,
                             detail_url = CASE WHEN ? != '' THEN ? ELSE detail_url END,
                             extra_json = ?, last_seen_at = ?, status_changed_at = ?, unseen = ?
                         WHERE uid = ?
@@ -520,6 +537,7 @@ class TrackerStore:
                             sub_date,
                             upd_date,
                             upd_date,
+                            final_due,
                             item.detail_url.strip(),
                             item.detail_url.strip(),
                             extra_json,
@@ -557,6 +575,7 @@ class TrackerStore:
         title: str,
         raw_status: str,
         submitted_date: str = "",
+        due_date: str = "",
         detail_url: str = "",
     ) -> ManuscriptRecord:
         """Create or update a manually tracked manuscript under the built-in manual account."""
@@ -576,6 +595,7 @@ class TrackerStore:
             raw_status=raw_status,
             submitted_date=submitted_date,
             updated_date=datetime.now().strftime("%Y-%m-%d"),
+            due_date=due_date,
             detail_url=detail_url,
         )
         self.apply_check_result(CheckResult(account_id=manual_id, ok=True, manuscripts=[parsed], message="手动添加稿件"))
@@ -583,6 +603,12 @@ class TrackerStore:
         rec = self.get_manuscript(uid)
         assert rec is not None
         return rec
+
+    def update_manuscript_due_date(self, uid: str, due_date: str) -> None:
+        """Allow manually setting or clearing a manuscript's revision due date."""
+        norm = normalize_due_date(due_date)
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE manuscripts SET due_date = ? WHERE uid = ?", (norm, uid))
 
     def update_manual_status(self, uid: str, new_status: str) -> ManuscriptRecord | None:
         """Update status of an existing manuscript manually and log the timeline event."""
@@ -675,6 +701,8 @@ class TrackerStore:
                 lines.append(f"- 原始状态：{m.raw_status}")
                 if m.submitted_date:
                     lines.append(f"- 投稿日期：{m.submitted_date}")
+                if m.due_date:
+                    lines.append(f"- 回复截稿时间：{m.due_date}")
                 if m.updated_date:
                     lines.append(f"- 最近更新：{m.updated_date}")
                 if m.detail_url:
@@ -723,6 +751,7 @@ class TrackerStore:
                     "stage": m.stage.value,
                     "submitted_date": m.submitted_date,
                     "updated_date": m.updated_date,
+                    "due_date": m.due_date,
                     "detail_url": m.detail_url,
                     "extra": m.extra,
                     "first_seen_at": m.first_seen_at,
@@ -768,9 +797,9 @@ class TrackerStore:
                     """
                     INSERT INTO manuscripts(
                         uid, account_id, adapter_id, journal, manuscript_id, title,
-                        raw_status, stage, submitted_date, updated_date, detail_url,
+                        raw_status, stage, submitted_date, updated_date, due_date, detail_url,
                         extra_json, first_seen_at, last_seen_at, status_changed_at, unseen, archived
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                     """,
                     (
                         uid,
@@ -783,6 +812,7 @@ class TrackerStore:
                         m.get("stage", Stage.UNKNOWN.value),
                         m.get("submitted_date", ""),
                         m.get("updated_date", ""),
+                        m.get("due_date", ""),
                         m.get("detail_url", ""),
                         json.dumps(m.get("extra") or {}, ensure_ascii=False),
                         m.get("first_seen_at") or now,

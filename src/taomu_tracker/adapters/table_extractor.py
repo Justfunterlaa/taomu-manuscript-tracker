@@ -12,7 +12,7 @@ import re
 from urllib.parse import urljoin, urlparse
 
 from ..core.models import ParsedManuscript, Stage
-from ..core.normalize import classify_stage, clean_text, normalize_date
+from ..core.normalize import classify_stage, clean_text, normalize_date, normalize_due_date
 
 _HEADER_PATTERNS: dict[str, tuple[str, ...]] = {
     "manuscript_id": (
@@ -61,6 +61,14 @@ _HEADER_PATTERNS: dict[str, tuple[str, ...]] = {
         r"\bdecision\s+date\b",
         r"更新日期",
         r"状态日期",
+    ),
+    "due_date": (
+        r"\b(revision\s+)?due(\s+(date|by|on))?\b",
+        r"\bdeadline\b",
+        r"submit(\s+revision)?\s+by",
+        r"截稿",
+        r"截止",
+        r"返修.*(日期|时间)",
     ),
 }
 
@@ -285,6 +293,13 @@ def extract_manuscripts_from_html(
                 journal_text = _cell(row, col_map.get("journal")) or journal_fallback
                 sub_date = normalize_date(_cell(row, col_map.get("submitted_date")))
                 upd_date = normalize_date(_cell(row, col_map.get("updated_date")))
+                due_date = normalize_due_date(_cell(row, col_map.get("due_date")))
+                if not due_date:
+                    for cell_txt, _, _ in row:
+                        if re.search(r"\b(?:due\s+(?:by|on)|deadline)\b|截稿|截止", cell_txt, re.IGNORECASE):
+                            due_date = normalize_due_date(cell_txt)
+                            if due_date:
+                                break
                 href = _href(row, col_map.get("title")) or _href(row, col_map.get("manuscript_id"))
                 detail_url = urljoin(base_url, href) if href and base_url else href
 
@@ -300,6 +315,7 @@ def extract_manuscripts_from_html(
                         raw_status=status_text,
                         submitted_date=sub_date,
                         updated_date=upd_date,
+                        due_date=due_date,
                         detail_url=detail_url,
                     )
                 )

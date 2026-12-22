@@ -240,6 +240,65 @@ def normalize_date(raw: str | None) -> str:
     return text[:32]
 
 
+def normalize_due_date(raw: str | None) -> str:
+    """
+    Parse revision deadline strings into 'YYYY-MM-DD HH:MM' (when time is given) or 'YYYY-MM-DD'.
+    Examples:
+      'Due by 5 January 2027 at 12:59 GMT+8' -> '2027-01-05 12:59'
+      'Revision Due: 15-Jan-2027' -> '2027-01-15'
+    """
+    text = clean_text(raw)
+    if not text:
+        return ""
+
+    stripped = re.sub(
+        r"^(?:revision\s+)?(?:due(?:\s+(?:date|by|on))?|submit(?:\s+revision)?\s+by|deadline|回复截稿时间|返修截稿时间|截稿时间|截止日期)\s*[:：]?\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+    if not stripped:
+        return ""
+
+    time_part = ""
+    tm = re.search(r"\b(?:at\s+)?(\d{1,2}:\d{2})(?::\d{2})?\b", stripped, flags=re.IGNORECASE)
+    if tm:
+        hh, mm = tm.group(1).split(":")
+        time_part = f"{int(hh):02d}:{int(mm):02d}"
+        date_only = stripped[: tm.start()].strip(" ,|-")
+    else:
+        date_only = re.sub(r"\s*(?:GMT|UTC)[+-]?\d*(?::\d{2})?.*$", "", stripped, flags=re.IGNORECASE).strip()
+
+    norm_d = normalize_date(date_only or stripped)
+    if not norm_d:
+        return ""
+    if time_part and re.match(r"^\d{4}-\d{2}-\d{2}$", norm_d):
+        return f"{norm_d} {time_part}"
+    return norm_d
+
+
+def format_due_countdown(due_date: str, now_dt: datetime | None = None) -> tuple[str, int | None]:
+    """Return a concise due-date label with remaining day countdown and signed days-left count."""
+    cleaned = clean_text(due_date)
+    if not cleaned:
+        return "", None
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})", cleaned)
+    if not m:
+        return cleaned, None
+    try:
+        due_d = datetime.strptime(m.group(1), "%Y-%m-%d").date()
+        ref = (now_dt or datetime.now()).date()
+        days = (due_d - ref).days
+    except ValueError:
+        return cleaned, None
+
+    if days > 0:
+        return f"{cleaned}（剩 {days} 天）", days
+    if days == 0:
+        return f"{cleaned}（今日截止）", 0
+    return f"{cleaned}（已超期 {-days} 天）", days
+
+
 def build_manuscript_uid(account_id: str, manuscript_id: str, title: str) -> str:
     """Create a stable, deterministic key for a manuscript within a portal account."""
     mid = clean_text(manuscript_id).lower()

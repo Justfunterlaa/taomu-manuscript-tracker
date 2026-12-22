@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from PyQt6.QtCore import Qt, QUrl
@@ -25,6 +26,7 @@ from PyQt6.QtWidgets import (
 
 from ..adapters import get_adapter
 from ..core.models import ManuscriptRecord, PortalAccount, StatusEvent
+from ..core.normalize import format_due_countdown
 from ..core.paths import publisher_logo_path
 from ..core.scheduler import PollScheduler
 
@@ -262,6 +264,8 @@ class ManualManuscriptDialog(QDialog):
         self.status_combo.setCurrentText("Under Review")
         self.date_edit = QLineEdit()
         self.date_edit.setPlaceholderText("YYYY-MM-DD（选填）")
+        self.due_edit = QLineEdit()
+        self.due_edit.setPlaceholderText("YYYY-MM-DD 或 YYYY-MM-DD HH:MM（返修截稿选填）")
         self.url_edit = QLineEdit()
         self.url_edit.setPlaceholderText("投稿网页链接（选填）")
 
@@ -270,6 +274,7 @@ class ManualManuscriptDialog(QDialog):
         form.addRow("论文标题：", self.title_edit)
         form.addRow("当前状态：", self.status_combo)
         form.addRow("投稿日期：", self.date_edit)
+        form.addRow("回复截稿时间：", self.due_edit)
         form.addRow("详情链接：", self.url_edit)
         layout.addLayout(form)
 
@@ -295,13 +300,15 @@ class ManuscriptDetailDialog(QDialog):
         record: ManuscriptRecord,
         events: list[StatusEvent],
         on_manual_update=None,
+        on_due_update=None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._record = record
         self._on_manual_update = on_manual_update
+        self._on_due_update = on_due_update
         self.setWindowTitle("稿件详情与状态时间线")
-        self.setMinimumSize(620, 480)
+        self.setMinimumSize(640, 520)
 
         root = QVBoxLayout(self)
         root.setSpacing(12)
@@ -323,8 +330,27 @@ class ManuscriptDetailDialog(QDialog):
         stage_lbl.setWordWrap(True)
         meta_form.addRow("当前状态：", stage_lbl)
         meta_form.addRow("投稿日期：", QLabel(record.submitted_date or "—"))
+        if record.due_date:
+            due_text, due_days = format_due_countdown(record.due_date)
+            due_lbl = QLabel(due_text)
+            due_color = "#DC2626" if (due_days is not None and due_days <= 3) else "#C85A3A"
+            due_lbl.setStyleSheet(f"color: {due_color}; font-weight: 700;")
+            meta_form.addRow("回复截稿时间：", due_lbl)
+        else:
+            meta_form.addRow("回复截稿时间：", QLabel("—"))
         meta_form.addRow("最近更新：", QLabel(record.updated_date or record.status_changed_at[:10]))
         root.addWidget(meta_box)
+
+        if on_due_update is not None:
+            due_row = QHBoxLayout()
+            self._due_edit = QLineEdit(record.due_date)
+            self._due_edit.setPlaceholderText("例如 2027-01-05 或 2027-01-05 12:59（留空清除）")
+            save_due_btn = QPushButton("保存截稿时间")
+            save_due_btn.clicked.connect(self._trigger_due_update)
+            due_row.addWidget(QLabel("回复截稿时间："))
+            due_row.addWidget(self._due_edit, 1)
+            due_row.addWidget(save_due_btn)
+            root.addLayout(due_row)
 
         if record.adapter_id == "manual" and on_manual_update is not None:
             upd_row = QHBoxLayout()
@@ -355,7 +381,10 @@ class ManuscriptDetailDialog(QDialog):
             row.setProperty("class", "Card")
             rl = QVBoxLayout(row)
             rl.setContentsMargins(12, 8, 12, 8)
-            ts = ev.detected_at[:16].replace("T", " ")
+            try:
+                ts = datetime.fromisoformat(ev.detected_at.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+            except Exception:
+                ts = ev.detected_at[:16].replace("T", " ")
             head = QLabel(f"{ts}   [{ev.new_stage.label_bilingual}]")
             head.setStyleSheet(f"color: {ev.new_stage.color_hex}; font-weight: 600; font-size: 12px;")
             body_text = f"{ev.old_status}  →  {ev.new_status}" if ev.old_status else ev.new_status
@@ -383,4 +412,9 @@ class ManuscriptDetailDialog(QDialog):
         val = self._new_status_combo.currentText().strip()
         if val and self._on_manual_update:
             self._on_manual_update(self._record.uid, val)
+            self.accept()
+
+    def _trigger_due_update(self) -> None:
+        if self._on_due_update:
+            self._on_due_update(self._record.uid, self._due_edit.text().strip())
             self.accept()
