@@ -213,6 +213,47 @@ QScrollArea, QWidget#ScrollHost {
     border: none;
     background-color: transparent;
 }
+
+QFrame#PromoBanner {
+    background-color: #F2EFE9;
+    border-bottom: 1px solid #E2DDD4;
+}
+
+QLabel#PromoBadge {
+    background-color: #E2DDD4;
+    color: #334155;
+    border-radius: 5px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+QLabel.PromoTitle {
+    color: #1E2430;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+QLabel.PromoSep {
+    color: #C7C2B8;
+    font-size: 12px;
+}
+
+QPushButton.PromoLink {
+    background-color: transparent;
+    border: none;
+    padding: 2px 4px;
+    color: #2563EB;
+    font-family: "Consolas", "SF Mono", "Menlo", monospace;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+QPushButton.PromoLink:hover {
+    background-color: transparent;
+    color: #1D4ED8;
+    text-decoration: underline;
+}
 """
 
 DARK_QSS = """
@@ -384,6 +425,47 @@ QStatusBar {
 QScrollArea, QWidget#ScrollHost {
     border: none;
     background-color: transparent;
+}
+
+QFrame#PromoBanner {
+    background-color: #171D2A;
+    border-bottom: 1px solid #262F42;
+}
+
+QLabel#PromoBadge {
+    background-color: #232C3E;
+    color: #CBD5E1;
+    border-radius: 5px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+QLabel.PromoTitle {
+    color: #E2E8F0;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+QLabel.PromoSep {
+    color: #334058;
+    font-size: 12px;
+}
+
+QPushButton.PromoLink {
+    background-color: transparent;
+    border: none;
+    padding: 2px 4px;
+    color: #60A5FA;
+    font-family: "Consolas", "SF Mono", "Menlo", monospace;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+QPushButton.PromoLink:hover {
+    background-color: transparent;
+    color: #93C5FD;
+    text-decoration: underline;
 }
 """
 

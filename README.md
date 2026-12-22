@@ -14,6 +14,13 @@
   <img src="https://img.shields.io/badge/Python-3.11%2B-3B6EA5.svg" alt="Python 3.11+">
 </p>
 
+## 赞助推荐
+
+- **Taomu 海外API中转站**：[taomu.xyz](https://taomu.xyz)
+- **Taomu 视频生成网站**：[aivideo.taomu.xyz](https://aivideo.taomu.xyz)
+
+---
+
 ## 简介
 
 桃牧投稿追踪是桃牧科研生态下的开源桌面应用，支持 Windows 10/11 与 macOS 12 及以上系统。它将分散在不同出版社与会议系统中的论文投稿状态汇总到统一的本地桌面看板中。软件在后台按设定频率检查状态变化，第一时间发送系统桌面通知和邮件提醒，并完整记录每篇稿件的状态时间线。

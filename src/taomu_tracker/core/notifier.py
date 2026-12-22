@@ -401,8 +401,14 @@ def render_change_email_parts(
     </tr>
     {''.join(html_cards)}
     <tr>
-      <td style="padding:12px 20px;font-size:11px;color:#94A3B8;background:#FAF9F6;">
-        本邮件由本机运行的 {APP_NAME_ZH} v{APP_VERSION} 自动检测并发送。
+      <td style="padding:12px 20px;font-size:11px;color:#94A3B8;background:#FAF9F6;line-height:1.7;">
+        <div>本邮件由本机运行的 {APP_NAME_ZH} v{APP_VERSION} 自动检测并发送。</div>
+        <div style="margin-top:4px;">
+          赞助推荐：
+          <a href="https://taomu.xyz" target="_blank" style="color:#2563EB;text-decoration:none;font-weight:600;">Taomu 海外API中转站 (taomu.xyz)</a>
+          &nbsp;|&nbsp;
+          <a href="https://aivideo.taomu.xyz" target="_blank" style="color:#2563EB;text-decoration:none;font-weight:600;">Taomu 视频生成网站 (aivideo.taomu.xyz)</a>
+        </div>
       </td>
     </tr>
   </table>

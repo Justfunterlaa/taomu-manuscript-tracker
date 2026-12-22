@@ -57,6 +57,12 @@ from .dialogs import ManualManuscriptDialog, ManuscriptDetailDialog, PortalAccou
 from .theme import get_stylesheet
 
 
+PROMO_LINKS: tuple[tuple[str, str, str], ...] = (
+    ("Taomu 海外API中转站", "taomu.xyz", "https://taomu.xyz"),
+    ("Taomu 视频生成网站", "aivideo.taomu.xyz", "https://aivideo.taomu.xyz"),
+)
+
+
 def _format_local_dt(iso_utc: str, fmt: str = "%Y-%m-%d %H:%M") -> str:
     """Convert stored UTC ISO timestamps (e.g. 2026-12-21T08:36:27Z) to local wall-clock time."""
     if not iso_utc:
@@ -221,15 +227,51 @@ class MainWindow(QMainWindow):
 
         outer.addWidget(sidebar)
 
+        right_col = QWidget()
+        right_layout = QVBoxLayout(right_col)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
+        right_layout.addWidget(self._build_promo_banner())
+
         self._stack = QStackedWidget()
         self._stack.addWidget(self._build_dashboard_page())
         self._stack.addWidget(self._build_accounts_page())
         self._stack.addWidget(self._build_logs_page())
         self._stack.addWidget(self._build_settings_page())
-        outer.addWidget(self._stack, 1)
+        right_layout.addWidget(self._stack, 1)
+        outer.addWidget(right_col, 1)
 
         self._switch_page(0)
         self.statusBar().showMessage("就绪：零密码设计，所有登录均在真实网页内完成")
+
+    def _build_promo_banner(self) -> QFrame:
+        banner = QFrame()
+        banner.setObjectName("PromoBanner")
+        row = QHBoxLayout(banner)
+        row.setContentsMargins(24, 7, 24, 7)
+        row.setSpacing(10)
+
+        badge = QLabel("赞助推荐")
+        badge.setObjectName("PromoBadge")
+        row.addWidget(badge)
+
+        for idx, (title, display, url) in enumerate(PROMO_LINKS):
+            if idx > 0:
+                sep = QLabel("|")
+                sep.setProperty("class", "PromoSep")
+                row.addWidget(sep)
+            t_lbl = QLabel(title)
+            t_lbl.setProperty("class", "PromoTitle")
+            row.addWidget(t_lbl)
+            link_btn = QPushButton(f"{display} ↗")
+            link_btn.setProperty("class", "PromoLink")
+            link_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            link_btn.setToolTip(f"打开 {url}")
+            link_btn.clicked.connect(lambda _=False, target=url: QDesktopServices.openUrl(QUrl(target)))
+            row.addWidget(link_btn)
+
+        row.addStretch(1)
+        return banner
 
     def _build_dashboard_page(self) -> QWidget:
         page = QWidget()
