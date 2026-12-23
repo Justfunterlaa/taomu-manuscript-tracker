@@ -14,6 +14,7 @@ from typing import Any, Iterator
 from .crypto import SecretVault, open_backup, seal_backup
 from .models import (
     CheckResult,
+    DeadlineAlert,
     ManuscriptRecord,
     ParsedManuscript,
     PortalAccount,
@@ -25,6 +26,7 @@ from .normalize import (
     build_manuscript_uid,
     classify_stage,
     clean_text,
+    format_due_countdown,
     is_boilerplate_text,
     normalize_date,
     normalize_due_date,
@@ -34,6 +36,8 @@ from .normalize import (
 DEFAULT_SETTINGS: dict[str, Any] = {
     "poll_interval_minutes": 60,
     "check_on_startup": True,
+    "due_alert_enabled": True,
+    "due_alert_days": 7,
     "notify_enabled": True,
     "minimize_to_tray": True,
     "theme": "light",
@@ -147,6 +151,15 @@ class TrackerStore:
                     level TEXT NOT NULL,
                     source TEXT NOT NULL,
                     message TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS deadline_alerts (
+                    manuscript_uid TEXT NOT NULL,
+                    due_date TEXT NOT NULL,
+                    milestone TEXT NOT NULL,
+                    sent_at TEXT NOT NULL,
+                    PRIMARY KEY (manuscript_uid, due_date, milestone),
+                    FOREIGN KEY (manuscript_uid) REFERENCES manuscripts(uid) ON DELETE CASCADE
                 );
                 """
             )
@@ -610,6 +623,94 @@ class TrackerStore:
         with self._lock, self._connect() as conn:
             conn.execute("UPDATE manuscripts SET due_date = ? WHERE uid = ?", (norm, uid))
 
+    def collect_pending_deadline_alerts(
+        self,
+        *,
+        now_dt: datetime | None = None,
+        mark_sent: bool = True,
+    ) -> list[DeadlineAlert]:
+        """
+        Evaluate active manuscripts with due_date against due_alert_days (default 7 days).
+        Triggers once on entering the N-day warning window, then at 3 days, 1 day, due day,
+        and once if overdue (within 3 days), deduplicated per (uid, due_date, milestone) and per day.
+        """
+        cfg = self.get_settings()
+        if not cfg.get("due_alert_enabled", True):
+            return []
+        threshold = max(1, min(30, int(cfg.get("due_alert_days", 7))))
+        ref_dt = now_dt or datetime.now()
+        today_local = ref_dt.strftime("%Y-%m-%d")
+        now_iso = (
+            ref_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if now_dt is not None
+            else utc_now_iso()
+        )
+
+        records = self.list_manuscripts(include_archived=False)
+        alerts: list[DeadlineAlert] = []
+        with self._lock, self._connect() as conn:
+            for m in records:
+                if not m.stage.is_active or not m.due_date:
+                    continue
+                due_display, days_left = format_due_countdown(m.due_date, ref_dt)
+                if days_left is None or days_left > threshold or days_left < -3:
+                    continue
+
+                if days_left < 0:
+                    milestone = "overdue"
+                elif days_left == 0:
+                    milestone = "day_0"
+                elif days_left == 1:
+                    milestone = "day_1"
+                elif days_left <= 3 and threshold >= 3:
+                    milestone = "day_3"
+                else:
+                    milestone = f"window_{threshold}d"
+
+                existing_rows = conn.execute(
+                    "SELECT milestone, sent_at FROM deadline_alerts WHERE manuscript_uid = ? AND due_date = ?",
+                    (m.uid, m.due_date),
+                ).fetchall()
+                sent_milestones = {r["milestone"] for r in existing_rows}
+                if milestone in sent_milestones:
+                    continue
+
+                # Avoid firing twice on the exact same calendar date if user tweaks threshold settings
+                already_today = False
+                for r in existing_rows:
+                    try:
+                        sent_local = (
+                            datetime.fromisoformat(r["sent_at"].replace("Z", "+00:00"))
+                            .astimezone()
+                            .strftime("%Y-%m-%d")
+                        )
+                    except Exception:
+                        sent_local = r["sent_at"][:10]
+                    if sent_local == today_local:
+                        already_today = True
+                        break
+                if already_today:
+                    continue
+
+                alerts.append(
+                    DeadlineAlert(
+                        manuscript=m,
+                        days_left=days_left,
+                        due_display=due_display,
+                        milestone=milestone,
+                    )
+                )
+                if mark_sent:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO deadline_alerts(manuscript_uid, due_date, milestone, sent_at)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (m.uid, m.due_date, milestone, now_iso),
+                    )
+        alerts.sort(key=lambda a: a.days_left)
+        return alerts
+
     def update_manual_status(self, uid: str, new_status: str) -> ManuscriptRecord | None:
         """Update status of an existing manuscript manually and log the timeline event."""
         rec = self.get_manuscript(uid)
@@ -845,6 +946,7 @@ class TrackerStore:
         with self._lock, self._connect() as conn:
             conn.executescript(
                 """
+                DELETE FROM deadline_alerts;
                 DELETE FROM status_history;
                 DELETE FROM manuscripts;
                 DELETE FROM accounts;

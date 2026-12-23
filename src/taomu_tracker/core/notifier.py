@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 
 from .. import APP_NAME_ZH, APP_VERSION
-from .models import StatusChange, StatusEvent
+from .models import DeadlineAlert, StatusChange, StatusEvent
 from .normalize import format_due_countdown
 
 if TYPE_CHECKING:
@@ -585,5 +585,195 @@ def send_changes_async(store: TrackerStore, changes: list[StatusChange]) -> None
             store.add_log("info", "邮件提醒", f"已通过 {via} 向 {config.recipient} 发送 {len(changes)} 条状态更新邮件")
         except Exception as exc:
             store.add_log("error", "邮件提醒", f"状态提醒邮件发送失败：{exc}")
+
+    threading.Thread(target=_job, daemon=True).start()
+
+
+def render_deadline_alert_email_parts(
+    alerts: list[DeadlineAlert],
+    *,
+    now_dt: datetime | None = None,
+) -> tuple[str, str, str]:
+    """Build urgent subject, plain text, and HTML email card for revision deadline alerts."""
+    ref_dt = now_dt or datetime.now()
+    now_str = ref_dt.strftime("%Y-%m-%d %H:%M")
+    ordered = sorted(alerts, key=lambda a: a.days_left)
+    first = ordered[0]
+    first_short = abbreviate_journal(first.manuscript.journal, first.manuscript.manuscript_id)
+
+    if len(ordered) == 1:
+        if first.days_left < 0:
+            subject = f"截稿超期预警（已超 {-first.days_left} 天）{first_short}：{first.manuscript.due_date}"
+        elif first.days_left == 0:
+            subject = f"今日截稿预警 {first_short}：{first.manuscript.due_date}"
+        else:
+            subject = f"截稿预警（剩 {first.days_left} 天）{first_short}：{first.manuscript.due_date}"
+        bits = [
+            b
+            for b in (
+                first.manuscript.manuscript_id,
+                f"截稿 {first.due_display}",
+                first.manuscript.title,
+            )
+            if b
+        ]
+        preheader = "｜".join(bits)
+    else:
+        shorts: list[str] = []
+        for a in ordered:
+            s = abbreviate_journal(a.manuscript.journal, a.manuscript.manuscript_id)
+            if s not in shorts:
+                shorts.append(s)
+        joined = "、".join(shorts[:3]) + (" 等" if len(shorts) > 3 else "")
+        subject = f"截稿预警：{len(ordered)} 篇稿件临近回复截稿（{joined}）"
+        preheader = "；".join(
+            f"{abbreviate_journal(a.manuscript.journal, a.manuscript.manuscript_id)} {a.due_display}"
+            for a in ordered[:3]
+        )
+
+    header_bg = "#991B1B" if first.days_left <= 3 else "#B45309"
+    plain_lines = [preheader, ""]
+    html_cards: list[str] = []
+
+    for a in ordered:
+        m = a.manuscript
+        short_j = abbreviate_journal(m.journal, m.manuscript_id)
+        sub_date = m.submitted_date or (m.first_seen_at[:10] if m.first_seen_at else "未记录")
+        elapsed = _days_since(sub_date, ref_dt)
+        sub_display = f"{sub_date}（已历时 {elapsed} 天）" if elapsed is not None else sub_date
+
+        if a.days_left < 0:
+            urgency_title = f"已超过回复截稿时间 {-a.days_left} 天，请尽快联系编辑部或确认是否已提交！"
+            box_bg, box_bd, box_fg = "#FEF2F2", "#FECACA", "#B91C1C"
+        elif a.days_left == 0:
+            urgency_title = "今天是回复截稿日，请务必在截止时间前完成提交！"
+            box_bg, box_bd, box_fg = "#FEF2F2", "#FECACA", "#B91C1C"
+        elif a.days_left <= 3:
+            urgency_title = f"距离回复截稿仅剩 {a.days_left} 天，请抓紧最终核对与上传！"
+            box_bg, box_bd, box_fg = "#FEF2F2", "#FECACA", "#B91C1C"
+        else:
+            urgency_title = f"距离回复截稿剩余 {a.days_left} 天，请合理安排返修与回复信进度。"
+            box_bg, box_bd, box_fg = "#FFF7ED", "#FED7AA", "#C2410C"
+
+        plain_lines.append(f"【{urgency_title}】")
+        plain_lines.append(f"期刊 / 会议：{short_j}（{m.journal}）" if short_j != m.journal else f"期刊 / 会议：{m.journal}")
+        plain_lines.append(f"论文题目：{m.title}")
+        if m.manuscript_id:
+            plain_lines.append(f"稿件编号：{m.manuscript_id}")
+        plain_lines.append(f"当前状态：{m.raw_status}")
+        plain_lines.append(f"回复截稿时间：{a.due_display}")
+        plain_lines.append(f"初次投稿时间：{sub_display}")
+        if m.detail_url:
+            plain_lines.append(f"详情链接：{m.detail_url}")
+        plain_lines.append("")
+
+        journal_html = (
+            f"<strong>{escape(short_j)}</strong>"
+            f"<span style='color:#64748B;font-size:12px;'> &nbsp;({escape(m.journal)})</span>"
+            if short_j != m.journal
+            else f"<strong>{escape(m.journal)}</strong>"
+        )
+        meta_rows = [
+            ("回复截稿时间", f"<strong style='color:{box_fg};font-size:14px;'>{escape(a.due_display)}</strong>"),
+            ("期刊 / 会议", journal_html),
+            ("稿件编号", escape(m.manuscript_id or "—")),
+            ("当前状态", escape(f"{m.stage.label_zh} ({m.raw_status})")),
+            ("初次投稿时间", escape(sub_display)),
+        ]
+        meta_table_html = "".join(
+            f"""
+            <tr>
+              <td style="padding:5px 10px 5px 0;width:104px;color:#64748B;font-size:12.5px;vertical-align:top;white-space:nowrap;">{label}</td>
+              <td style="padding:5px 0;color:#1E293B;font-size:13px;vertical-align:top;">{val_html}</td>
+            </tr>
+            """
+            for label, val_html in meta_rows
+        )
+
+        action_html = ""
+        if m.detail_url and m.detail_url.startswith(("http://", "https://")):
+            action_html = (
+                "<div style='margin-top:14px;'>"
+                f"<a href='{escape(m.detail_url)}' target='_blank' "
+                "style='display:inline-block;background:#1E293B;color:#FFFFFF;text-decoration:none;"
+                "padding:8px 16px;border-radius:8px;font-size:12.5px;font-weight:600;'>"
+                "打开投稿系统提交返修 &rarr;</a></div>"
+            )
+
+        html_cards.append(
+            f"""
+            <tr>
+              <td style="padding:18px 20px;border-bottom:1px solid #ECE8DF;">
+                <div style="font-size:15px;font-weight:700;color:#0F172A;line-height:1.45;margin-bottom:10px;">
+                  {escape(m.title)}
+                </div>
+                <div style="background:{box_bg};border:1px solid {box_bd};border-radius:8px;padding:10px 14px;margin-bottom:12px;">
+                  <div style="font-size:13px;color:{box_fg};font-weight:700;">
+                    {escape(urgency_title)}
+                  </div>
+                  <div style="font-size:12px;color:#475569;margin-top:4px;">
+                    截止时间：<strong>{escape(a.due_display)}</strong>
+                  </div>
+                </div>
+                <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">
+                  {meta_table_html}
+                </table>
+                {action_html}
+              </td>
+            </tr>
+            """
+        )
+
+    preheader_html = (
+        "<div style='display:none;font-size:1px;color:#F7F6F3;line-height:1px;"
+        "max-height:0px;max-width:0px;opacity:0;overflow:hidden;'>"
+        f"{escape(preheader)}&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;"
+        "</div>"
+    )
+    html_body = f"""<!doctype html>
+<html>
+<body style="margin:0;padding:20px;background:#F7F6F3;font-family:'Microsoft YaHei','Segoe UI',sans-serif;">
+  {preheader_html}
+  <table width="100%" cellpadding="0" cellspacing="0" style="max-width:640px;margin:0 auto;background:#FFFFFF;border:1px solid #E5E1D8;border-radius:12px;overflow:hidden;">
+    <tr>
+      <td style="background:{header_bg};color:#FFFFFF;padding:16px 20px;">
+        <div style="font-size:16px;font-weight:700;line-height:1.4;">{escape(subject)}</div>
+        <div style="font-size:12px;color:#FDE68A;margin-top:4px;">{APP_NAME_ZH} &nbsp;|&nbsp; 预警时间：{now_str}</div>
+      </td>
+    </tr>
+    {''.join(html_cards)}
+    <tr>
+      <td style="padding:12px 20px;font-size:11px;color:#94A3B8;background:#FAF9F6;line-height:1.7;">
+        <div>本邮件由本机运行的 {APP_NAME_ZH} v{APP_VERSION} 自动触发截稿预警并发送。</div>
+        <div style="margin-top:4px;">
+          赞助推荐：
+          <a href="https://taomu.xyz" target="_blank" style="color:#2563EB;text-decoration:none;font-weight:600;">Taomu 海外API中转站 (taomu.xyz)</a>
+          &nbsp;|&nbsp;
+          <a href="https://aivideo.taomu.xyz" target="_blank" style="color:#2563EB;text-decoration:none;font-weight:600;">Taomu 视频生成网站 (aivideo.taomu.xyz)</a>
+        </div>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>"""
+    return subject, "\n".join(plain_lines), html_body
+
+
+def send_deadline_alerts_async(store: TrackerStore, alerts: list[DeadlineAlert]) -> None:
+    """Dispatch a revision deadline warning email off the UI thread if email alerts are enabled."""
+    if not alerts:
+        return
+    config = load_email_config(store)
+    if not config.enabled or not config.is_ready():
+        return
+
+    def _job() -> None:
+        try:
+            subject, plain_text, html_body = render_deadline_alert_email_parts(alerts)
+            send_email(config, subject, plain_text, html_body)
+            via = "Resend" if config.provider == "resend" else "SMTP"
+            store.add_log("info", "截稿预警", f"已通过 {via} 向 {config.recipient} 发送 {len(alerts)} 条返修截稿预警邮件")
+        except Exception as exc:
+            store.add_log("error", "截稿预警", f"返修截稿预警邮件发送失败：{exc}")
 
     threading.Thread(target=_job, daemon=True).start()

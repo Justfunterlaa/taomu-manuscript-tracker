@@ -1,17 +1,19 @@
 """Tests for SMTP email notification builder, config persistence, and delivery."""
 
+from datetime import datetime
 import pathlib
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
 from taomu_tracker.core.crypto import SecretVault
-from taomu_tracker.core.models import ManuscriptRecord, Stage, StatusChange
+from taomu_tracker.core.models import DeadlineAlert, ManuscriptRecord, Stage, StatusChange
 from taomu_tracker.core.notifier import (
     EmailConfig,
     abbreviate_journal,
     build_change_email,
     load_email_config,
+    render_deadline_alert_email_parts,
     send_email,
     send_smtp_email,
 )
@@ -90,6 +92,46 @@ class TestEmailNotifier(unittest.TestCase):
         self.assertIn("回复截稿时间：2027-01-05 12:59", rev_plain)
         self.assertIn("回复截稿时间", rev_html)
         self.assertIn("2027-01-05 12:59", rev_html)
+
+    def test_render_deadline_alert_email_parts(self):
+        rec = ManuscriptRecord(
+            uid="ms_due1",
+            account_id="acc_1",
+            adapter_id="ieee_portal",
+            journal="IEEE Transactions on Industrial Informatics",
+            manuscript_id="TII-26-11292",
+            title="Redundancy-Based Data-Driven Iterative Learning Control",
+            raw_status="In Revision",
+            stage=Stage.REVISION,
+            submitted_date="2026-11-13",
+            due_date="2027-01-05 12:59",
+            detail_url="https://ieee.submission.researchexchange.com/submission/dashboard",
+        )
+        alert7 = DeadlineAlert(
+            manuscript=rec,
+            days_left=7,
+            due_display="2027-01-05 12:59（剩 7 天）",
+            milestone="window_7d",
+        )
+        subj, plain, html = render_deadline_alert_email_parts(
+            [alert7], now_dt=datetime(2026, 12, 29, 9, 0)
+        )
+        self.assertEqual(subj, "截稿预警（剩 7 天）IEEE TII：2027-01-05 12:59")
+        self.assertIn("TII-26-11292", plain)
+        self.assertIn("距离回复截稿剩余 7 天", html)
+        self.assertIn("#B45309", html)
+
+        alert2 = DeadlineAlert(
+            manuscript=rec,
+            days_left=2,
+            due_display="2027-01-05 12:59（剩 2 天）",
+            milestone="day_3",
+        )
+        subj2, _, html2 = render_deadline_alert_email_parts(
+            [alert2], now_dt=datetime(2027, 1, 3, 9, 0)
+        )
+        self.assertEqual(subj2, "截稿预警（剩 2 天）IEEE TII：2027-01-05 12:59")
+        self.assertIn("#991B1B", html2)
 
     def test_encrypted_email_password_persistence(self):
         with tempfile.TemporaryDirectory() as td:

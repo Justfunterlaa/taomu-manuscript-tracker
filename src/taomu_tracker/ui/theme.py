@@ -254,6 +254,18 @@ QPushButton.PromoLink:hover {
     color: #1D4ED8;
     text-decoration: underline;
 }
+
+QFrame#DeadlineAlertBanner {
+    background-color: #FEF2F2;
+    border: 1px solid #FECACA;
+    border-radius: 10px;
+}
+
+QLabel#DeadlineAlertText {
+    color: #B91C1C;
+    font-size: 12.5px;
+    font-weight: 600;
+}
 """
 
 DARK_QSS = """
@@ -466,6 +478,18 @@ QPushButton.PromoLink:hover {
     background-color: transparent;
     color: #93C5FD;
     text-decoration: underline;
+}
+
+QFrame#DeadlineAlertBanner {
+    background-color: #361C20;
+    border: 1px solid #6E2D35;
+    border-radius: 10px;
+}
+
+QLabel#DeadlineAlertText {
+    color: #FCA5A5;
+    font-size: 12.5px;
+    font-weight: 600;
 }
 """
 

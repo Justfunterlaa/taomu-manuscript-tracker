@@ -3,7 +3,7 @@
     Build the standalone Windows desktop package for Taomu Manuscript Tracker.
 #>
 param(
-    [string]$Version = "1.6.1"
+    [string]$Version = "1.7.0"
 )
 
 $ErrorActionPreference = "Stop"

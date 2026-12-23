@@ -1,5 +1,6 @@
 """Tests for SecretVault, SQLite diffing, Markdown export, backup, and cross-platform paths."""
 
+from datetime import datetime
 import os
 import pathlib
 import sys
@@ -282,6 +283,47 @@ class TestCryptoAndStorage(unittest.TestCase):
             self.assertEqual(recs[0].title, "Multi-Robot Task Planning via Error-Informed Process Reward Learning")
             self.assertEqual(recs[0].raw_status, "Under Review")
             self.assertEqual(len(store.get_history(recs[0].uid)), 1)
+
+    def test_deadline_alert_7day_milestones_and_deduplication(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = pathlib.Path(td)
+            store = TrackerStore(tmp_path / "due.db", SecretVault(tmp_path / "vault.key"))
+            rec = store.add_manual_manuscript(
+                journal="IEEE Transactions on Industrial Informatics",
+                manuscript_id="TII-26-11292",
+                title="Redundancy-Based Data-Driven Iterative Learning Control",
+                raw_status="In Revision",
+                submitted_date="2026-11-13",
+                due_date="2027-01-05 12:59",
+            )
+            # 13 days left -> outside 7-day warning window
+            self.assertEqual(store.collect_pending_deadline_alerts(now_dt=datetime(2026, 12, 23, 16, 30)), [])
+
+            # 7 days left -> triggers once for window_7d
+            a7 = store.collect_pending_deadline_alerts(now_dt=datetime(2026, 12, 29, 9, 0))
+            self.assertEqual(len(a7), 1)
+            self.assertEqual((a7[0].days_left, a7[0].milestone), (7, "window_7d"))
+
+            # Re-checking 1 hour later or at 5 days left -> deduplicated (no spam)
+            self.assertEqual(store.collect_pending_deadline_alerts(now_dt=datetime(2026, 12, 29, 10, 0)), [])
+            self.assertEqual(store.collect_pending_deadline_alerts(now_dt=datetime(2026, 12, 31, 9, 0)), [])
+
+            # 3 days, 1 day, and due day checkpoints each fire once
+            a3 = store.collect_pending_deadline_alerts(now_dt=datetime(2027, 1, 2, 9, 0))
+            self.assertEqual([(a.days_left, a.milestone) for a in a3], [(3, "day_3")])
+            self.assertEqual(store.collect_pending_deadline_alerts(now_dt=datetime(2027, 1, 3, 9, 0)), [])
+
+            a1 = store.collect_pending_deadline_alerts(now_dt=datetime(2027, 1, 4, 9, 0))
+            self.assertEqual([(a.days_left, a.milestone) for a in a1], [(1, "day_1")])
+
+            a0 = store.collect_pending_deadline_alerts(now_dt=datetime(2027, 1, 5, 9, 0))
+            self.assertEqual([(a.days_left, a.milestone) for a in a0], [(0, "day_0")])
+
+            # Extension to a new due date automatically re-arms the 7-day alert
+            store.update_manuscript_due_date(rec.uid, "2027-01-20 12:59")
+            self.assertEqual(store.collect_pending_deadline_alerts(now_dt=datetime(2027, 1, 10, 9, 0)), [])
+            a_ext = store.collect_pending_deadline_alerts(now_dt=datetime(2027, 1, 13, 9, 0))
+            self.assertEqual([(a.days_left, a.milestone) for a in a_ext], [(7, "window_7d")])
 
 
 if __name__ == "__main__":

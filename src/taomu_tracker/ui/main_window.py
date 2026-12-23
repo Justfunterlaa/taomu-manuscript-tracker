@@ -41,13 +41,14 @@ from .. import APP_NAME_EN, APP_NAME_ZH, APP_VERSION
 from ..adapters import get_adapter, list_adapter_metas
 from ..adapters.base import AdapterMeta
 from ..core.browser import InteractiveLoginResult
-from ..core.models import CheckResult, ManuscriptRecord, PortalAccount, Stage, StatusChange
+from ..core.models import CheckResult, DeadlineAlert, ManuscriptRecord, PortalAccount, Stage, StatusChange
 from ..core.normalize import format_due_countdown
 from ..core.notifier import (
     RESEND_DEFAULT_FROM,
     SMTP_PRESET_MAP,
     SMTP_PRESETS,
     EmailConfig,
+    abbreviate_journal,
     send_test_email,
 )
 from ..core.paths import asset_path, data_dir, publisher_logo_path
@@ -108,8 +109,8 @@ class MainWindow(QMainWindow):
         self._expired_account: PortalAccount | None = None
 
         self.setWindowTitle(f"{APP_NAME_ZH} - {APP_NAME_EN} v{APP_VERSION}")
-        self.resize(1200, 790)
-        self.setMinimumSize(980, 640)
+        self.resize(1260, 800)
+        self.setMinimumSize(1020, 640)
 
         self._app_icon = self._load_icon()
         self.setWindowIcon(self._app_icon)
@@ -323,6 +324,24 @@ class MainWindow(QMainWindow):
         sb.addWidget(self._relogin_quick_btn)
         layout.addWidget(sync_bar)
 
+        # Revision deadline warning banner (auto-shown when any active paper enters the N-day warning window)
+        self._due_alert_banner = QFrame()
+        self._due_alert_banner.setObjectName("DeadlineAlertBanner")
+        db_row = QHBoxLayout(self._due_alert_banner)
+        db_row.setContentsMargins(14, 8, 14, 8)
+        db_row.setSpacing(10)
+        self._due_alert_lbl = QLabel("")
+        self._due_alert_lbl.setObjectName("DeadlineAlertText")
+        self._due_alert_lbl.setWordWrap(True)
+        due_filter_btn = QPushButton("只看需修改")
+        due_filter_btn.setProperty("class", "DangerBtn")
+        due_filter_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        due_filter_btn.clicked.connect(lambda: self._set_filter("revision"))
+        db_row.addWidget(self._due_alert_lbl, 1)
+        db_row.addWidget(due_filter_btn)
+        self._due_alert_banner.setVisible(False)
+        layout.addWidget(self._due_alert_banner)
+
         # 6 bilingual academic stage stat cards
         stats_row = QHBoxLayout()
         stats_row.setSpacing(10)
@@ -390,7 +409,7 @@ class MainWindow(QMainWindow):
         self._ms_table.setShowGrid(True)
         hdr = self._ms_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        hdr.resizeSection(0, 195)
+        hdr.resizeSection(0, 175)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
@@ -662,6 +681,22 @@ class MainWindow(QMainWindow):
         self._startup_check_cb = QCheckBox("启动软件后自动在后台静默刷新一次（已开启本机加密会话持久化，重启免重复验证）")
         form.addRow("启动同步：", self._startup_check_cb)
 
+        due_row_widget = QWidget()
+        due_row_layout = QHBoxLayout(due_row_widget)
+        due_row_layout.setContentsMargins(0, 0, 0, 0)
+        due_row_layout.setSpacing(8)
+        self._due_alert_cb = QCheckBox("开启返修截稿预警（桌面弹窗与邮件双提醒，进入预警窗口及剩 3/1/0 天提醒一次）")
+        self._due_alert_days_spin = QSpinBox()
+        self._due_alert_days_spin.setRange(1, 30)
+        self._due_alert_days_spin.setValue(7)
+        self._due_alert_days_spin.setSuffix(" 天")
+        self._due_alert_days_spin.setFixedWidth(84)
+        due_row_layout.addWidget(self._due_alert_cb)
+        due_row_layout.addWidget(QLabel("提前"))
+        due_row_layout.addWidget(self._due_alert_days_spin)
+        due_row_layout.addStretch(1)
+        form.addRow("截稿预警：", due_row_widget)
+
         self._browser_combo = QComboBox()
         auto_label = (
             "自动选择（优先本机 Chrome，其次 Edge / Chromium）"
@@ -884,6 +919,7 @@ class MainWindow(QMainWindow):
         self._scheduler.account_checking.connect(self._on_account_checking)
         self._scheduler.account_updated.connect(self._on_account_updated)
         self._scheduler.status_changes_detected.connect(self._on_status_changes)
+        self._scheduler.deadline_alerts_detected.connect(self._on_deadline_alerts)
         self._scheduler.status_notice.connect(lambda m: self.statusBar().showMessage(m))
 
     def _startup_hint(self) -> None:
@@ -893,6 +929,7 @@ class MainWindow(QMainWindow):
     def _maybe_startup_check(self) -> None:
         if self._is_smoke_test or self._force_quit:
             return
+        self._scheduler.check_deadline_alerts()
         cfg = self._store.get_settings()
         if not cfg.get("check_on_startup", True):
             return
@@ -1009,6 +1046,34 @@ class MainWindow(QMainWindow):
             filtered.append(m)
 
         self._displayed_records = filtered
+        cfg = self._store.get_settings()
+        due_alert_enabled = bool(cfg.get("due_alert_enabled", True))
+        due_alert_days = max(1, min(30, int(cfg.get("due_alert_days", 7))))
+        is_dark = str(cfg.get("theme", "light")) == "dark"
+
+        # Update top deadline warning banner across all active manuscripts
+        urgent_items: list[tuple[int, ManuscriptRecord, str]] = []
+        if due_alert_enabled:
+            for m in all_items:
+                if not m.stage.is_active or not m.due_date:
+                    continue
+                d_txt, d_left = format_due_countdown(m.due_date)
+                if d_left is not None and d_left <= due_alert_days:
+                    urgent_items.append((d_left, m, d_txt))
+        urgent_items.sort(key=lambda t: t[0])
+        if urgent_items:
+            parts = [
+                f"{abbreviate_journal(m.journal, m.manuscript_id)}（{m.manuscript_id or m.title[:18]}）{d_txt}"
+                for _, m, d_txt in urgent_items[:3]
+            ]
+            suffix = f" 等共 {len(urgent_items)} 篇" if len(urgent_items) > 3 else ""
+            self._due_alert_lbl.setText(
+                f"⚠ 截稿预警（{due_alert_days} 天内）：" + "；".join(parts) + suffix
+            )
+            self._due_alert_banner.setVisible(True)
+        else:
+            self._due_alert_banner.setVisible(False)
+
         self._ms_table.setRowCount(len(filtered))
         for row, m in enumerate(filtered):
             prefix = "● " if m.unseen else ""
@@ -1023,15 +1088,18 @@ class MainWindow(QMainWindow):
 
             if m.due_date:
                 due_txt, due_days = format_due_countdown(m.due_date)
-                due_item = QTableWidgetItem(due_txt)
+                in_alert = due_alert_enabled and due_days is not None and due_days <= due_alert_days
+                due_item = QTableWidgetItem(f"⚠ {due_txt}" if in_alert else due_txt)
                 if due_days is not None and due_days <= 3:
-                    due_item.setForeground(QColor("#DC2626"))
-                elif due_days is not None and due_days <= 14:
-                    due_item.setForeground(QColor("#C85A3A"))
+                    due_item.setForeground(QColor("#F87171" if is_dark else "#DC2626"))
+                    due_item.setBackground(QColor("#3A1E22" if is_dark else "#FEF2F2"))
+                elif in_alert:
+                    due_item.setForeground(QColor("#FB923C" if is_dark else "#C85A3A"))
+                    due_item.setBackground(QColor("#36281A" if is_dark else "#FFF7ED"))
                 else:
-                    due_item.setForeground(QColor("#9A6324"))
+                    due_item.setForeground(QColor("#D4A373" if is_dark else "#9A6324"))
                 fnt = due_item.font()
-                fnt.setBold(True)
+                fnt.setBold(bool(in_alert))
                 due_item.setFont(fnt)
             else:
                 due_item = QTableWidgetItem("—")
@@ -1097,6 +1165,8 @@ class MainWindow(QMainWindow):
         if idx >= 0:
             self._interval_combo.setCurrentIndex(idx)
         self._startup_check_cb.setChecked(bool(cfg.get("check_on_startup", True)))
+        self._due_alert_cb.setChecked(bool(cfg.get("due_alert_enabled", True)))
+        self._due_alert_days_spin.setValue(max(1, min(30, int(cfg.get("due_alert_days", 7)))))
         bidx = self._browser_combo.findData(str(cfg.get("browser_channel", "auto")))
         if bidx >= 0:
             self._browser_combo.setCurrentIndex(bidx)
@@ -1204,6 +1274,7 @@ class MainWindow(QMainWindow):
     def _on_update_due_date(self, uid: str, due_date: str) -> None:
         self._store.update_manuscript_due_date(uid, due_date)
         self.refresh_all_views()
+        self._scheduler.check_deadline_alerts()
 
     def _on_delete_selected_manuscript(self) -> None:
         row = self._ms_table.currentRow()
@@ -1307,6 +1378,8 @@ class MainWindow(QMainWindow):
             {
                 "poll_interval_minutes": self._interval_combo.currentData(),
                 "check_on_startup": self._startup_check_cb.isChecked(),
+                "due_alert_enabled": self._due_alert_cb.isChecked(),
+                "due_alert_days": self._due_alert_days_spin.value(),
                 "browser_channel": self._browser_combo.currentData(),
                 "theme": self._theme_combo.currentData(),
                 "notify_enabled": self._notify_cb.isChecked(),
@@ -1316,7 +1389,8 @@ class MainWindow(QMainWindow):
         )
         self._scheduler.apply_settings()
         self._apply_theme()
-        self._render_sync_banner()
+        self.refresh_all_views()
+        self._scheduler.check_deadline_alerts()
         self.statusBar().showMessage("常规设置已保存。")
 
     def _collect_email_form(self) -> EmailConfig:
@@ -1473,6 +1547,23 @@ class MainWindow(QMainWindow):
             "\n".join(lines),
             self._app_icon,
             8000,
+        )
+
+    def _on_deadline_alerts(self, alerts: list[DeadlineAlert]) -> None:
+        self.refresh_all_views()
+        if not self._store.get_settings().get("notify_enabled", True):
+            return
+        lines = [
+            f"[{abbreviate_journal(a.manuscript.journal, a.manuscript.manuscript_id)}] 截稿：{a.due_display}"
+            for a in alerts[:4]
+        ]
+        if len(alerts) > 4:
+            lines.append(f"……共 {len(alerts)} 篇稿件临近截稿")
+        self._tray.showMessage(
+            f"{APP_NAME_ZH}：返修截稿预警",
+            "\n".join(lines),
+            self._app_icon,
+            10000,
         )
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:

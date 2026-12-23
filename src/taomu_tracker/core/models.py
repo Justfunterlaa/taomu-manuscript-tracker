@@ -153,6 +153,16 @@ class StatusChange:
 
 
 @dataclass
+class DeadlineAlert:
+    """Pending revision deadline warning ready for desktop & email notification."""
+
+    manuscript: ManuscriptRecord
+    days_left: int
+    due_display: str
+    milestone: str
+
+
+@dataclass
 class CheckResult:
     """Outcome of polling one configured portal account."""
 

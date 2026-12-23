@@ -10,8 +10,8 @@ from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
 
 from ..adapters import get_adapter
 from .browser import BrowserSessionManager, InteractiveLoginResult
-from .models import CheckResult, PortalAccount, StatusChange
-from .notifier import send_changes_async
+from .models import CheckResult, DeadlineAlert, PortalAccount, StatusChange
+from .notifier import send_changes_async, send_deadline_alerts_async
 from .storage import TrackerStore
 
 
@@ -106,6 +106,7 @@ class PollScheduler(QObject):
     account_checking = pyqtSignal(str)
     account_updated = pyqtSignal(object, list)
     status_changes_detected = pyqtSignal(list)
+    deadline_alerts_detected = pyqtSignal(list)
     status_notice = pyqtSignal(str)
 
     def __init__(self, store: TrackerStore, browser: BrowserSessionManager, parent: QObject | None = None) -> None:
@@ -118,6 +119,9 @@ class PollScheduler(QObject):
         self._next_poll_at: datetime | None = None
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.check_all)
+        self._due_timer = QTimer(self)
+        self._due_timer.timeout.connect(self.check_deadline_alerts)
+        self._due_timer.start(60 * 60 * 1000)  # Check revision deadlines hourly even between portal polls
         self.apply_settings()
 
     @property
@@ -224,7 +228,19 @@ class PollScheduler(QObject):
         if changes:
             send_changes_async(self._store, changes)
             self.status_changes_detected.emit(changes)
+        self.check_deadline_alerts()
         return len(parsed)
+
+    def check_deadline_alerts(self) -> list[DeadlineAlert]:
+        """Scan active manuscripts for approaching revision deadlines (default <= 7 days) and dispatch alerts."""
+        alerts = self._store.collect_pending_deadline_alerts(mark_sent=True)
+        if not alerts:
+            return []
+        summary = "；".join(f"{a.manuscript.manuscript_id or a.manuscript.journal} {a.due_display}" for a in alerts[:3])
+        self._store.add_log("warn", "截稿预警", f"触发 {len(alerts)} 条返修截稿预警：{summary}")
+        send_deadline_alerts_async(self._store, alerts)
+        self.deadline_alerts_detected.emit(alerts)
+        return alerts
 
     def launch_interactive_login(
         self,
@@ -244,6 +260,7 @@ class PollScheduler(QObject):
 
     def shutdown(self) -> None:
         self._timer.stop()
+        self._due_timer.stop()
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_stop()
             self._worker.wait(3000)
@@ -261,3 +278,4 @@ class PollScheduler(QObject):
         self._timer.start(self._poll_interval_minutes * 60 * 1000)
         self.poll_state_changed.emit(False)
         self._worker = None
+        self.check_deadline_alerts()
